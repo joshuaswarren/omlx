@@ -3448,6 +3448,28 @@ async def health(response: Response):
             "current_model_memory": _server_state.engine_pool.current_model_memory,
         }
 
+    models = []
+    if _server_state.engine_pool is not None:
+        from .server_metrics import get_server_metrics
+
+        metrics = get_server_metrics()
+        for model_id, entry in _server_state.engine_pool._entries.items():
+            queue_depth = 0
+            engine = entry.engine
+            if engine is not None:
+                async_core = getattr(engine, "_engine", None)
+                core = getattr(async_core, "engine", None)
+                sched = getattr(core, "scheduler", None)
+                if sched is not None:
+                    queue_depth = len(getattr(sched, "waiting", []))
+            models.append(
+                {
+                    "model_id": model_id,
+                    "queue_depth": queue_depth,
+                    "decode_tps_p50": metrics.decode_tps_p50(model_id),
+                }
+            )
+
     loading = not _server_state.pinned_preload_complete
     if loading:
         response.status_code = 503
@@ -3456,6 +3478,7 @@ async def health(response: Response):
         "default_model": _server_state.default_model,
         "engine_pool": pool_status,
         "mcp": mcp_info,
+        "models": models,
     }
 
 

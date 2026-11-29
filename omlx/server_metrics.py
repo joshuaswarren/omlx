@@ -9,8 +9,10 @@ while all-time metrics persist across restarts via JSON file.
 
 import json
 import logging
+import statistics
 import threading
 import time
+from collections import deque
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Dict, Optional
 
@@ -21,6 +23,9 @@ logger = logging.getLogger(__name__)
 
 # Interval between periodic saves of all-time stats (seconds)
 _SAVE_INTERVAL = 300
+
+# Per-request decode tok/s samples kept per model for p50 reporting.
+_DECODE_TPS_WINDOW = 128
 
 
 class ServerMetrics:
@@ -50,6 +55,7 @@ class ServerMetrics:
         self.total_prefill_duration: float = 0.0
         self.total_generation_duration: float = 0.0
         self._per_model: Dict[str, Dict[str, Any]] = {}
+        self._decode_tps: Dict[str, deque] = {}
 
         # Preflight rejections — split by reason so operators can tell
         # "user fed an oversize prompt" (hard_limit) apart from "system
@@ -201,6 +207,15 @@ class ServerMetrics:
                 m["prefill_duration"] += prefill_duration
                 m["generation_duration"] += generation_duration
 
+                if generation_duration > 0 and completion_tokens > 0:
+                    if model_id not in self._decode_tps:
+                        self._decode_tps[model_id] = deque(
+                            maxlen=_DECODE_TPS_WINDOW
+                        )
+                    self._decode_tps[model_id].append(
+                        completion_tokens / generation_duration
+                    )
+
                 # Per-model counters (all-time)
                 if model_id not in self._alltime_per_model:
                     self._alltime_per_model[model_id] = self._new_model_counters()
@@ -249,6 +264,20 @@ class ServerMetrics:
                 reason = "other"
                 self.preflight_rejections.setdefault("other", 0)
             self.preflight_rejections[reason] += 1
+
+    def decode_tps_p50(self, model_id: str) -> float | None:
+        """Median per-request decode tok/s for ``model_id``.
+
+        Samples come from the last ``_DECODE_TPS_WINDOW`` completed
+        requests of this session. Returns ``None`` when the model has
+        no completed generation yet.
+        """
+        with self._lock:
+            samples = self._decode_tps.get(model_id)
+            if not samples:
+                return None
+            ordered = sorted(samples)
+        return round(statistics.median(ordered), 1)
 
     def _build_snapshot(
         self,

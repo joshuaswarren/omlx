@@ -1535,6 +1535,51 @@ class TestHealthPreloadReadiness:
         finally:
             server_mod._server_state.pinned_preload_complete = old
 
+    @pytest.mark.asyncio
+    async def test_health_reports_per_model_queue_and_decode_p50(self):
+        from types import SimpleNamespace
+
+        from fastapi import Response
+
+        from omlx import server as server_mod
+        from omlx.server_metrics import get_server_metrics
+
+        sched = SimpleNamespace(waiting=[object(), object()])
+        core = SimpleNamespace(scheduler=sched)
+        engine = SimpleNamespace(_engine=SimpleNamespace(engine=core))
+        pool = SimpleNamespace(
+            _entries={
+                "r71-health-model": SimpleNamespace(engine=engine),
+            },
+            model_count=1,
+            loaded_model_count=1,
+            current_model_memory=0,
+        )
+
+        metrics = get_server_metrics()
+        for tokens in (100, 200, 300):
+            metrics.record_request_complete(
+                prompt_tokens=10,
+                completion_tokens=tokens,
+                generation_duration=1.0,
+                model_id="r71-health-model",
+            )
+
+        old_pool = server_mod._server_state.engine_pool
+        old_flag = server_mod._server_state.pinned_preload_complete
+        try:
+            server_mod._server_state.engine_pool = pool
+            server_mod._server_state.pinned_preload_complete = True
+            resp = Response()
+            body = await server_mod.health(resp)
+        finally:
+            server_mod._server_state.engine_pool = old_pool
+            server_mod._server_state.pinned_preload_complete = old_flag
+
+        entry = {m["model_id"]: m for m in body["models"]}["r71-health-model"]
+        assert entry["queue_depth"] == 2
+        assert entry["decode_tps_p50"] == 200.0
+
 
 @pytest.mark.parametrize("stream", [False, True])
 @pytest.mark.parametrize(
