@@ -243,9 +243,67 @@ class EngineEntry:
     load_failure_at: float | None = None
 
 
+EVICTION_POLICY = """
+Resident-model warm-cache eviction policy (R79).
+
+The pool keeps loaded engines warm until one of the triggers below runs.
+Every trigger honours the same protection set and the same victim order;
+the only exception is an explicit unload, which may override pinning.
+
+Protections — a loaded entry is never evicted while:
+  1. ``is_pinned`` is set (explicit ``request_unload`` is the only override);
+  2. ``in_use`` > 0 (an ``acquire()`` lease is held);
+  3. the engine reports active requests, or scheduler work remains;
+  4. ``is_loading`` is set (the load is still in flight).
+
+Victim order — least recently used first, by ``last_access``
+(bumped on load, acquire, release, and when a busy entry survives an
+unload attempt).
+
+Triggers, in the order each mechanism runs:
+  1. Pre-load admission (``get_engine``): while projected residency exceeds
+     ``min(admission soft target, ceiling)`` the LRU victim is evicted before
+     the new weights allocate. Above the soft target with no victim left the
+     load is still admitted under the ceiling; only above the ceiling does
+     admission refuse, after a committed-baseline re-test (#1623).
+  2. Prefill headroom (``_evict_idle_lru_for_prefill``): idle LRU engines
+     (excluding the requesting model) are evicted first; when none remain,
+     the pooled-buffer reclaim runs, then the requesting model's ANE
+     prefill banks are shed. A request returning for more headroom after a
+     reclaim escalates straight to the bank release.
+  3. TTL (``check_ttl_expirations``): a model idle longer than its
+     ``ttl_seconds`` — or the global ``idle_timeout_seconds`` fallback —
+     is unloaded. Pinned and loading entries are exempt; a busy entry has
+     its ``last_access`` refreshed instead. ``_suppress_ttl`` disables the
+     sweep for benchmarks.
+  4. Explicit unload (``request_unload``): a quiescent engine unloads
+     immediately; a busy one gets a pending-unload marker (new acquisitions
+     fail with ModelBusyError), its active requests are aborted, and it
+     unloads as leases and scheduler work drain. This is the one path that
+     overrides ``is_pinned``.
+  5. Opportunistic idle unload (``unload_if_idle_unpinned``): unloads a
+     resident engine only when it is idle and unpinned; used when the pool
+     wants a model gone without blocking on a deadline.
+  6. DFlash exclusivity (``_unload_other_dflash_engines``): starting a
+     DFlash engine unloads other idle DFlash engines, because they share
+     process-global hook state.
+  7. Shutdown (``shutdown``): every resident engine unloads regardless of
+     pin or lease state.
+
+The hot (prefix/KV) cache is a separate, model-adjacent budget shared
+process-wide via ``hot_cache_budget``; it counts against admission sizing
+but is never an eviction victim itself.
+"""
+
+
 class EnginePool:
     """
     Manages multiple model engines with LRU-based memory management.
+
+    The resident-model warm cache follows EVICTION_POLICY (above): the
+    protection set, the LRU victim order, and the trigger list are the
+    contract; docs/engine-pool-eviction.md describes the same policy with
+    the configuration knobs.
 
     Features:
     - Pre-load memory checking (evict before load, not after)
