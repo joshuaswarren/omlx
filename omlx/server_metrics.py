@@ -8,11 +8,12 @@ while all-time metrics persist across restarts via JSON file.
 """
 
 import json
+from collections import deque
 import logging
 import threading
 import time
 from pathlib import Path
-from typing import Any, Dict, Optional
+from typing import Deque, Any, Dict, Optional
 
 logger = logging.getLogger(__name__)
 
@@ -64,6 +65,10 @@ class ServerMetrics:
         self._alltime_requests: int = 0
         self._alltime_prefill_duration: float = 0.0
         self._alltime_generation_duration: float = 0.0
+        # R35: per-model inflight request depth and bounded tok/s samples
+        # (session-scoped; a fresh process starts a new window)
+        self._inflight: Dict[str, int] = {}
+        self._tps_samples: Dict[str, Deque[float]] = {}
         self._alltime_per_model: Dict[str, Dict[str, Any]] = {}
 
         self._start_time = time.time()
@@ -156,6 +161,13 @@ class ServerMetrics:
             finally:
                 self._lock.acquire()
 
+    def record_request_start(self, model_id: str) -> None:
+        """Count a request entering the model's serving path (R35 queue depth)."""
+        if not model_id:
+            return
+        with self._lock:
+            self._inflight[model_id] = self._inflight.get(model_id, 0) + 1
+
     def record_request_complete(
         self,
         prompt_tokens: int,
@@ -183,6 +195,11 @@ class ServerMetrics:
             self._alltime_prefill_duration += prefill_duration
             self._alltime_generation_duration += generation_duration
 
+            if model_id:
+                self._inflight[model_id] = max(
+                    0, self._inflight.get(model_id, 1) - 1
+                )
+
             # Per-model counters (session)
             if model_id:
                 if model_id not in self._per_model:
@@ -194,6 +211,11 @@ class ServerMetrics:
                 m["requests"] += 1
                 m["prefill_duration"] += prefill_duration
                 m["generation_duration"] += generation_duration
+                if generation_duration > 0 and completion_tokens > 0:
+                    samples = self._tps_samples.setdefault(
+                        model_id, deque(maxlen=100)
+                    )
+                    samples.append(completion_tokens / generation_duration)
 
                 # Per-model counters (all-time)
                 if model_id not in self._alltime_per_model:
@@ -251,6 +273,23 @@ class ServerMetrics:
             "avg_generation_tps": round(avg_generation_tps, 1),
             "uptime_seconds": round(uptime, 1),
         }
+
+    def health_models(self) -> Dict[str, Dict[str, float]]:
+        """R35: per-model queue depth and tok/s p50 for /health."""
+        with self._lock:
+            out: Dict[str, Dict[str, float]] = {}
+            for model_id, depth in self._inflight.items():
+                samples = sorted(self._tps_samples.get(model_id, ()))
+                p50 = (
+                    samples[len(samples) // 2]
+                    if samples
+                    else 0.0
+                )
+                out[model_id] = {
+                    "queue_depth": depth,
+                    "tok_s_p50": round(p50, 2),
+                }
+            return out
 
     def get_snapshot(
         self, model_id: str = "", scope: str = "session"

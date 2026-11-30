@@ -2524,11 +2524,13 @@ async def health(response: Response):
     loading = not _server_state.pinned_preload_complete
     if loading:
         response.status_code = 503
+    models_health = get_server_metrics().health_models()
     return {
         "status": "loading" if loading else "healthy",
         "default_model": _server_state.default_model,
         "engine_pool": pool_status,
         "mcp": mcp_info,
+        "models": models_health,
     }
 
 
@@ -3613,6 +3615,7 @@ async def create_chat_completion(
 
         # Use the exact model selected by the pool, including fallback.
         resolved_model = _serving_model_id(lease, request.model)
+        get_server_metrics().record_request_start(resolved_model)  # R35 queue depth
 
         # Get per-model settings
         max_tool_result_tokens = None
