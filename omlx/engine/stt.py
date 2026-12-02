@@ -13,7 +13,11 @@ when mlx-audio is not installed.
 import asyncio
 import gc
 import logging
+import re
+import shutil
+import subprocess
 import threading
+import unicodedata
 from collections.abc import AsyncIterator
 from typing import Any
 
@@ -21,6 +25,7 @@ import mlx.core as mx
 import numpy as np
 
 from ..engine_core import get_mlx_executor
+from ..patches.mlx_audio_compat import ensure_qwen3_asr_audio_quantization
 from .base import BaseNonStreamingEngine
 
 logger = logging.getLogger(__name__)
@@ -117,6 +122,30 @@ def _normalize_result_language(raw_lang: Any) -> Any:
     return raw_lang
 
 
+def _audio_duration(audio_path: str) -> float | None:
+    """Return the audio length in seconds from file metadata."""
+    import miniaudio
+
+    try:
+        return miniaudio.get_file_info(audio_path).duration
+    except miniaudio.DecodeError:
+        pass
+    # mlx-audio decodes the formats miniaudio cannot read (M4A, Opus) with ffmpeg.
+    ffprobe = shutil.which("ffprobe")
+    if ffprobe is None:
+        return None
+    probe = subprocess.run(
+        [ffprobe, "-v", "error", "-show_entries", "format=duration"]
+        + ["-of", "csv=p=0", audio_path],
+        capture_output=True,
+        text=True,
+    )
+    try:
+        return float(probe.stdout)
+    except ValueError:
+        return None
+
+
 def _map_stt_prompt_kwargs(model: Any, prompt: str | None) -> dict[str, str]:
     """Map the OpenAI ``prompt`` field onto the backend's biasing hook.
 
@@ -146,6 +175,73 @@ def _map_stt_prompt_kwargs(model: Any, prompt: str | None) -> dict[str, str]:
         type(model).__name__,
     )
     return {}
+
+
+_NEMOTRON_TRANSCRIBE_MODULE = "mlx_audio.stt.models.nemotron_transcribe."
+_VIBEVOICE_ASR_MODULE = "mlx_audio.stt.models.vibevoice_asr."
+_SPEAKER_TAG = re.compile(r"<spk:(\d+)>\s*", re.IGNORECASE)
+
+
+def _nemotron_turns(text: str, words: list[dict]) -> list[dict]:
+    """Group Nemotron word timestamps into the transcript's speaker turns.
+
+    Each speaker's words arrive in transcript order, so a turn takes the next
+    words of its speaker that occur in its text.
+    """
+    # The aligner matches NFC characters for Chinese and Japanese.
+    parts = _SPEAKER_TAG.split(unicodedata.normalize("NFC", text))
+    # Text before the first tag has no speaker unless there are no tags.
+    tags = [0 if len(parts) == 1 else None, *map(int, parts[1::2])]
+    pending: dict[Any, list[dict]] = {}
+    for word in words:
+        pending.setdefault(word["speaker"], []).append(word)
+    used = dict.fromkeys(pending, 0)
+    turns = []
+    for tag, turn_text in zip(tags, parts[::2]):
+        queue, pos, taken = pending.get(tag, []), 0, []
+        while used.get(tag, 0) < len(queue):
+            word = queue[used[tag]]
+            found = turn_text.find(word["text"], pos)
+            if found < 0:
+                break
+            pos = found + len(word["text"])
+            used[tag] += 1
+            taken.append(word)
+        if taken and tag is not None:
+            turns.append(
+                {
+                    "speaker": tag,
+                    "start": min(w["start"] for w in taken),
+                    "end": max(w["end"] for w in taken),
+                    "text": turn_text.strip(),
+                }
+            )
+    if any(used[tag] < len(queue) for tag, queue in pending.items()):
+        raise ValueError("Nemotron word timestamps do not match the transcript")
+    return turns
+
+
+def _speaker_turns(
+    model: Any, text: str, segments: list[dict]
+) -> tuple[str, list[dict]]:
+    """Return plain text and speaker turns from a diarizing backend."""
+    turns = [
+        {
+            "speaker": s.get("speaker", s.get("speaker_id")),
+            "start": s.get("start"),
+            "end": s.get("end"),
+            "text": s.get("text"),
+        }
+        for s in segments
+    ]
+    if type(model).__module__.startswith(_NEMOTRON_TRANSCRIBE_MODULE):
+        return _SPEAKER_TAG.sub("", text).strip(), _nemotron_turns(text, turns)
+    if turns:
+        # VibeVoice text is the raw JSON transcript, and its non-speech
+        # segments such as [Silence] carry no speaker.
+        turns = [t for t in turns if t["speaker"] is not None]
+        text = " ".join(t["text"] for t in turns if isinstance(t["text"], str))
+    return text, turns
 
 
 def _wrap_stt_load_error(model_name: str, exc: Exception) -> Exception:
@@ -435,6 +531,95 @@ class _WhisperRealtimeBackend:
         return [text] if text else []
 
 
+class _SegmentedRealtimeBackend:
+    """Push-input adapter for STT models that only decode complete audio.
+
+    Buffered audio is transcribed at each speech pause. Without a pause it
+    is cut at ``SEGMENT_SECONDS`` on a quiet point, like the segmented file
+    stream. All *_sync methods run on the MLX executor; ``feed`` is
+    thread-safe and cheap.
+    """
+
+    QUIET_RMS = 0.01
+    FRAME_SECONDS = 0.1
+    PAUSE_SECONDS = 0.7
+    MIN_VOICED_SECONDS = 0.3
+    PREROLL_SECONDS = 0.3
+    SEGMENT_SECONDS = 30.0
+
+    def __init__(self, model: Any, language: str | None = None):
+        self._model = model
+        self._language = _normalize_stt_generate_language(model, language)
+        self._pending: list[np.ndarray] = []
+        self._lock = threading.Lock()
+        self._audio = np.zeros(0, dtype=np.float32)
+        self._emitted = False
+
+    def feed(self, samples: np.ndarray) -> None:
+        with self._lock:
+            self._pending.append(samples)
+
+    def _take(self) -> None:
+        with self._lock:
+            pending, self._pending = self._pending, []
+        if pending:
+            self._audio = np.concatenate([self._audio, *pending])
+
+    def _speech_stats(self) -> tuple[float, float]:
+        """Return voiced seconds and trailing quiet seconds of the buffer."""
+        frame = int(self.FRAME_SECONDS * REALTIME_SAMPLE_RATE)
+        n = len(self._audio) // frame
+        if n == 0:
+            return 0.0, 0.0
+        frames = self._audio[: n * frame].reshape(n, frame).astype(np.float64)
+        voiced = np.sqrt(np.mean(frames**2, axis=1)) >= self.QUIET_RMS
+        if not voiced.any():
+            return 0.0, n * self.FRAME_SECONDS
+        trailing = n - 1 - int(np.flatnonzero(voiced)[-1])
+        return int(voiced.sum()) * self.FRAME_SECONDS, trailing * self.FRAME_SECONDS
+
+    def _transcribe(self, segments: list[np.ndarray]) -> list[str]:
+        kwargs = {"language": self._language} if self._language else {}
+        out: list[str] = []
+        for segment in segments:
+            # mlx-audio generate() takes a path or mx.array, not NumPy.
+            result = self._model.generate(mx.array(segment), **kwargs)
+            text = (getattr(result, "text", "") or "").strip()
+            if text:
+                out.append(" " + text if self._emitted else text)
+                self._emitted = True
+        return out
+
+    def poll_sync(self) -> list[str]:
+        self._take()
+        sr = REALTIME_SAMPLE_RATE
+        if len(self._audio) > self.SEGMENT_SECONDS * sr:
+            *done, self._audio = _split_audio_segments(
+                self._audio, sr, self.SEGMENT_SECONDS
+            )
+            return self._transcribe(done)
+        voiced, quiet = self._speech_stats()
+        if voiced and quiet < self.PAUSE_SECONDS:
+            return []
+        if voiced >= self.MIN_VOICED_SECONDS:
+            audio, self._audio = self._audio, self._audio[:0]
+            return self._transcribe([audio])
+        # Silence or a short click: keep a lead-in for the next onset.
+        self._audio = self._audio[-int(self.PREROLL_SECONDS * sr) :]
+        return []
+
+    def close_sync(self) -> list[str]:
+        self._take()
+        voiced, _ = self._speech_stats()
+        if voiced < self.MIN_VOICED_SECONDS:
+            return []
+        return self._transcribe(
+            _split_audio_segments(
+                self._audio, REALTIME_SAMPLE_RATE, self.SEGMENT_SECONDS
+            )
+        )
+
+
 class _VoxtralRealtimeBackend:
     """Push-input adapter over mlx-audio's VoxtralStreamingSession."""
 
@@ -564,6 +749,7 @@ class STTEngine(BaseNonStreamingEngine):
         model_name = self._model_name
 
         def _load_sync():
+            ensure_qwen3_asr_audio_quantization()
             # load_model returns a single nn.Module, not a tuple
             return _load_model(model_name)
 
@@ -575,7 +761,10 @@ class STTEngine(BaseNonStreamingEngine):
             # whisper variants) often omit preprocessor_config.json, which
             # mlx-audio / HuggingFace AutoFeatureExtractor reports with an
             # opaque OSError. Re-raise with an actionable message instead.
-            raise _wrap_stt_load_error(model_name, exc) from exc
+            wrapped = _wrap_stt_load_error(model_name, exc)
+            if wrapped is exc:
+                raise  # ``raise exc from exc`` would make exc its own __cause__.
+            raise wrapped from exc
 
         # #800: Whisper models in mlx-audio load silently without a
         # HuggingFace processor when preprocessor_config.json is missing
@@ -607,6 +796,7 @@ class STTEngine(BaseNonStreamingEngine):
         audio_path: str,
         language: str | None = None,
         prompt: str | None = None,
+        diarize: bool = False,
         **kwargs,
     ) -> dict[str, Any]:
         """
@@ -619,6 +809,9 @@ class STTEngine(BaseNonStreamingEngine):
                 ``prompt`` field), mapped onto the backend's biasing hook
                 (Qwen3-ASR ``system_prompt``, Whisper ``initial_prompt``);
                 ignored by backends without one
+            diarize: Return speaker turns (``speaker``, ``start``, ``end``,
+                ``text``) and the decoded audio length as ``duration``.
+                Requires ``supports_diarization()``.
             **kwargs: Additional model-specific parameters
 
         Returns:
@@ -665,7 +858,16 @@ class STTEngine(BaseNonStreamingEngine):
                 gen_kwargs["language"] = generate_language
             gen_kwargs.update(_map_stt_prompt_kwargs(model, prompt))
 
-            result = model.generate(audio_path, **gen_kwargs)
+            audio = audio_path
+            if diarize:
+                from mlx_audio.stt.utils import load_audio
+
+                # Decode once so the reported duration matches the model input.
+                audio = load_audio(audio_path, sr=model.sample_rate)
+                if type(model).__module__.startswith(_NEMOTRON_TRANSCRIBE_MODULE):
+                    gen_kwargs.update(task="saa", word_timestamps=True)
+
+            result = model.generate(audio, **gen_kwargs)
 
             # result is typically an STTOutput dataclass with:
             # text, segments, language, total_time, etc.
@@ -681,20 +883,27 @@ class STTEngine(BaseNonStreamingEngine):
                     _normalize_segment(s) for s in raw_segs
                 ] if raw_segs else []
 
-                return {
+                output = {
                     "text": result.text or "",
                     "language": raw_lang,
                     "segments": segments,
-                    "duration": getattr(
-                        result, "total_time", 0.0
+                    "duration": (
+                        audio.shape[-1] / model.sample_rate
+                        if diarize
+                        else _audio_duration(audio_path)
                     ),
                 }
+                if diarize:
+                    output["text"], output["segments"] = _speaker_turns(
+                        model, output["text"], segments
+                    )
+                return output
             # Fallback for unexpected return types
             return {
                 "text": str(result),
                 "language": language,
                 "segments": [],
-                "duration": 0.0,
+                "duration": _audio_duration(audio_path),
             }
 
         activity_id = self._begin_activity(
@@ -734,6 +943,17 @@ class STTEngine(BaseNonStreamingEngine):
         except (TypeError, ValueError):
             return False
         return "stream" in params
+
+    def supports_diarization(self) -> bool:
+        """True when the loaded backend returns timed speaker labels."""
+        module = type(self._model).__module__
+        if module.startswith(_NEMOTRON_TRANSCRIBE_MODULE):
+            # Word timing needs the CTC head and its alignment tokenizer.
+            return (
+                self._model.ctc_timestamp is not None
+                and self._model._alignment_tokenizer is not None
+            )
+        return module.startswith(_VIBEVOICE_ASR_MODULE)
 
     async def transcribe_stream(
         self,
@@ -1082,17 +1302,18 @@ class STTEngine(BaseNonStreamingEngine):
             )
 
     def supports_realtime_stt(self) -> bool:
-        """True when the loaded model supports push-based realtime decoding.
+        """True when the loaded model can serve a realtime session.
 
         Whisper-family models expose ``generate_streaming`` (AlignAtt
         StreamingDecoder); voxtral_realtime exposes
         ``create_streaming_session``. Other STT backends only accept a
-        complete audio input.
+        complete audio input and are transcribed per speech pause.
         """
         if self._model is None:
             return False
-        return hasattr(self._model, "create_streaming_session") or hasattr(
-            self._model, "generate_streaming"
+        return any(
+            hasattr(self._model, name)
+            for name in ("create_streaming_session", "generate_streaming", "generate")
         )
 
     async def create_realtime_session(
@@ -1117,18 +1338,23 @@ class STTEngine(BaseNonStreamingEngine):
                 f"model '{self._model_name}'."
             )
 
-        model = self._model
-        if hasattr(model, "create_streaming_session"):
-            backend: Any = _VoxtralRealtimeBackend(model)
-            loop = asyncio.get_running_loop()
-            await loop.run_in_executor(get_mlx_executor(), backend.start_sync)
-        else:
-            backend = _WhisperRealtimeBackend(model, language=language)
-
         self._realtime_active = True
         activity_id = self._begin_activity(
             "transcribing", detail="Realtime transcription"
         )
+        try:
+            model = self._model
+            if hasattr(model, "create_streaming_session"):
+                backend: Any = _VoxtralRealtimeBackend(model)
+                loop = asyncio.get_running_loop()
+                await loop.run_in_executor(get_mlx_executor(), backend.start_sync)
+            elif hasattr(model, "generate_streaming"):
+                backend = _WhisperRealtimeBackend(model, language=language)
+            else:
+                backend = _SegmentedRealtimeBackend(model, language=language)
+        except BaseException:
+            await self._release_realtime_session(activity_id)
+            raise
         logger.info("STT realtime session started: model=%s", self._model_name)
         return RealtimeTranscriptionSession(self, backend, activity_id)
 

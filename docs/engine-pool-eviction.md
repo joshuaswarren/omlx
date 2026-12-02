@@ -63,13 +63,7 @@ path that overrides `is_pinned`.
 Unloads a resident engine only when it is idle and unpinned; used when the
 pool wants a model gone without a deadline or abort.
 
-### 6. DFlash exclusivity (`_unload_other_dflash_engines`)
-
-Starting a DFlash engine unloads other idle DFlash engines — they share
-process-global hook state, so two resident DFlash engines can leak state
-across model switches.
-
-### 7. Shutdown (`shutdown`)
+### 6. Shutdown (`shutdown`)
 
 Every resident engine unloads regardless of pin or lease state.
 

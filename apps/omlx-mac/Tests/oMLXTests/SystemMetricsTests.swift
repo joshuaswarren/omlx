@@ -9,6 +9,13 @@ import XCTest
 
 final class SystemMetricsTests: XCTestCase {
 
+    /// Resolve the expectation the way the app does, through the main
+    /// bundle. Pinning English here fails on any non-English host, and the
+    /// point of the assertion is the key mapping, not the language.
+    private static func localized(_ key: String, _ fallback: String) -> String {
+        NSLocalizedString(key, bundle: .main, value: fallback, comment: "")
+    }
+
     // MARK: - Thermal severity mapping
 
     func testThermalSeverityNominal() {
@@ -40,10 +47,10 @@ final class SystemMetricsTests: XCTestCase {
     }
 
     func testThermalLabelsMatchSeverity() {
-        XCTAssertEqual(SystemMetricsPoller.label(for: .nominal),  "Nominal")
-        XCTAssertEqual(SystemMetricsPoller.label(for: .fair),     "Fair")
-        XCTAssertEqual(SystemMetricsPoller.label(for: .serious),  "Serious")
-        XCTAssertEqual(SystemMetricsPoller.label(for: .critical), "Critical")
+        XCTAssertEqual(SystemMetricsPoller.label(for: .nominal),  Self.localized("metrics.thermal.nominal", "Nominal"))
+        XCTAssertEqual(SystemMetricsPoller.label(for: .fair),     Self.localized("metrics.thermal.fair", "Fair"))
+        XCTAssertEqual(SystemMetricsPoller.label(for: .serious),  Self.localized("metrics.thermal.serious", "Serious"))
+        XCTAssertEqual(SystemMetricsPoller.label(for: .critical), Self.localized("metrics.thermal.critical", "Critical"))
     }
 
     // MARK: - GPU utilization clamp
@@ -82,7 +89,7 @@ final class SystemMetricsTests: XCTestCase {
         XCTAssertEqual(vm.gpuUtilizationPercent, 0.0, accuracy: 0.001)
     }
 
-    // MARK: - Bytes → GB formatter
+    // MARK: - Byte formatters
 
     func testFormatBytesAsGbRoundsToOneDecimal() {
         // 34.6 GB in decimal bytes = 34_600_000_000.
@@ -92,6 +99,11 @@ final class SystemMetricsTests: XCTestCase {
 
     func testFormatBytesAsGbZero() {
         XCTAssertEqual(SystemMetricsPoller.formatBytesAsGB(0), "0.0")
+    }
+
+    func testFormatBytesAsGibUsesBinaryUnits() {
+        XCTAssertEqual(SystemMetricsPoller.formatBytesAsGiB(51_539_607_552), "48.0")
+        XCTAssertEqual(SystemMetricsPoller.formatBytesAsGiB(2_684_354_560), "2.5")
     }
 
     func testFormatBytesAsGbRoundsHalfUp() {
@@ -119,7 +131,7 @@ final class SystemMetricsTests: XCTestCase {
             uptimeSeconds: 0,
             host: nil,
             port: nil,
-            apiKey: nil,
+            apiKeySet: nil,
             cliPrefix: nil,
             activeModels: StatsDTO.ActiveModelsDTO(
                 models: [],

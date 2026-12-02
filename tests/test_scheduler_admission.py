@@ -23,7 +23,7 @@ def _scheduler(*, max_num_seqs: int = 1, max_waiting_requests: int | None = 0):
     scheduler.running = {}
     scheduler.prefilling = deque()
     scheduler.requests = {}
-    scheduler._serialize_llama4_requests = False
+    scheduler._serialize_requests = False
     scheduler._generation_overflow_recovery_ids = set()
     scheduler.block_aware_cache = MagicMock()
     scheduler._admission_lock = threading.Lock()
@@ -33,6 +33,13 @@ def _scheduler(*, max_num_seqs: int = 1, max_waiting_requests: int | None = 0):
     scheduler._throttle_notified_requests = set()
     scheduler._memory_admission_blocked_request_id = None
     scheduler._memory_admission_blocked_since = 0.0
+    scheduler._pending_memory_requeue = False
+    scheduler._memory_requeue_ids = set()
+    scheduler._abort_keep_cache_ids = set()
+    scheduler.moe_offload_stats = None
+    scheduler._ssd_prefetches = {}
+    scheduler._boundary_snapshot_required = None
+    scheduler.model = None
     scheduler._store_cache_admission_blocked_request_id = None
     scheduler._store_cache_admission_blocked_since = 0.0
     scheduler._inflight_store_futures = {}
