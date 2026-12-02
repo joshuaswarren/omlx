@@ -40,6 +40,27 @@ logger = logging.getLogger(__name__)
 
 _FP16_MAX = 65504.0
 
+# Keep the original across module reloads so the wrapper never wraps itself.
+_dflash2_from_dict = getattr(
+    DFlash2Config, "_omlx_original_from_dict", DFlash2Config.from_dict.__func__
+)
+DFlash2Config._omlx_original_from_dict = _dflash2_from_dict
+
+
+@classmethod
+def _from_dict_without_target_depth(cls, params: dict) -> DFlash2Config:
+    # shortcut: mlx-vlm 409267f7 makes num_target_layers optional; drop this
+    # once the pin includes it. Until then a drafter that omits it is checked
+    # against the dataclass default (32) and refused (#5413).
+    ids = (params.get("dflash_config") or {}).get("target_layer_ids")
+    if "num_target_layers" not in params and ids:
+        params = {**params, "num_target_layers": max(int(i) for i in ids) + 1}
+    return _dflash2_from_dict(cls, params)
+
+
+DFlash2Config.from_dict = _from_dict_without_target_depth
+DFlash2Config.from_hf_dict = _from_dict_without_target_depth
+
 
 def resolve_block_size(
     model: nn.Module, requested: int | None, max_rows: int | None = None
