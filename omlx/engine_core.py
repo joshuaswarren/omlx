@@ -887,7 +887,7 @@ class EngineCore:
         try:
             await asyncio.shield(submission)
         except BaseException:
-            def abort_after_submission(_future) -> None:
+            def abort_after_submission(_future=None) -> None:
                 try:
                     self.scheduler.abort_request(request_id)
                 except Exception as abort_exc:  # noqa: BLE001
@@ -896,7 +896,12 @@ class EngineCore:
                     )
                 self._wake_engine_loop()
 
-            submission.add_done_callback(abort_after_submission)
+            # A failed insert is already done: abort now. A cancelled caller
+            # leaves the shielded insert running: abort once it lands.
+            if submission.done():
+                abort_after_submission()
+            else:
+                submission.add_done_callback(abort_after_submission)
             self._cleanup_request(request_id)
             raise
         self._wake_engine_loop()
