@@ -1,7 +1,7 @@
 // PR 12 — Quantization screen (oQ universal dynamic quantization).
 //
 // Mirrors the "Quantizer" tab from the HTML admin panel
-// (omlx/admin/templates/dashboard/_models.html:1025-1280 + dashboard.js:3437-
+// (apps/omlx-web/omlx_web/templates/dashboard/_models.html:1025-1280 + dashboard.js:3437-
 // 3680). Wires the /admin/api/oq/* endpoints — list / estimate / start /
 // tasks / cancel / remove — onto a stack of sections:
 //
@@ -68,7 +68,7 @@ struct QuantizationScreen: View {
                 selectedModelPath: $vm.selectedModelPath,
                 sensitivityModelPath: $vm.sensitivityModelPath,
                 oqLevel: $vm.oqLevel,
-                enhanced: vm.enhanced,
+                variantSuffix: vm.variantSuffix,
                 isStarting: vm.isStarting,
                 modelsLoaded: vm.modelsLoaded,
                 onStart: { vm.startQuantization(client: services.client) }
@@ -84,6 +84,8 @@ struct QuantizationScreen: View {
 
             EnhancedQuantizationSection(
                 enabled: $vm.enhanced,
+                hadamard: $vm.hadamard,
+                supportsOqh: vm.selectedSupportsOqh,
                 reuseCache: $vm.imatrixReuseCache,
                 cachePath: $vm.imatrixCachePath,
                 strictCoverage: $vm.imatrixStrict
@@ -94,8 +96,10 @@ struct QuantizationScreen: View {
                 isOpen: $vm.advancedOpen,
                 selectedIsVLM: vm.selectedIsVLM,
                 selectedHasMTP: vm.selectedHasMTP,
+                selectedHasEngram: vm.selectedHasEngram,
                 textOnly: $vm.textOnly,
                 preserveMtp: $vm.preserveMtp,
+                preserveNgram: $vm.preserveNgram,
                 dtype: $vm.dtype
             )
             .padding(.bottom, 12)
@@ -103,7 +107,11 @@ struct QuantizationScreen: View {
             MessageBanner(error: vm.lastError, success: vm.lastSuccess)
 
             if vm.modelsLoaded && vm.models.isEmpty {
-                EmptyModelsBanner()
+                HintLine(text: String(localized: "quant.empty_models",
+                                      defaultValue: "No full-precision models found on disk. Download one from the Downloads tab first.",
+                                      comment: "Banner shown when no full-precision models are available to quantize"))
+                    .padding(.horizontal, 14)
+                    .padding(.top, 6)
             }
 
             QueueSection(
@@ -135,6 +143,15 @@ struct QuantizationScreen: View {
         .onChange(of: vm.preserveMtp) { _, _ in
             vm.scheduleEstimateRefresh(client: services.client)
         }
+        .onChange(of: vm.preserveNgram) { _, _ in
+            vm.scheduleEstimateRefresh(client: services.client)
+        }
+        .onChange(of: vm.textOnly) { _, _ in
+            vm.scheduleEstimateRefresh(client: services.client)
+        }
+        .onChange(of: vm.dtype) { _, _ in
+            vm.scheduleEstimateRefresh(client: services.client)
+        }
         .sheet(item: $vm.uploadTarget) { task in
             UploadModalView(task: task, vm: vm, client: services.client)
         }
@@ -149,7 +166,7 @@ private struct SourceModelSection: View {
     @Binding var selectedModelPath: String
     @Binding var sensitivityModelPath: String
     @Binding var oqLevel: Double
-    let enhanced: Bool
+    let variantSuffix: String
     let isStarting: Bool
     let modelsLoaded: Bool
     let onStart: () -> Void
@@ -179,7 +196,7 @@ private struct SourceModelSection: View {
             ) {
                 Popup(
                     selection: $selectedModelPath,
-                    width: 320,
+                    width: .controlWide,
                     options: modelOptions
                 )
             }
@@ -195,7 +212,7 @@ private struct SourceModelSection: View {
                 ) {
                     Popup(
                         selection: $sensitivityModelPath,
-                        width: 320,
+                        width: .controlWide,
                         options: sensitivityOptions
                     )
                 }
@@ -209,7 +226,7 @@ private struct SourceModelSection: View {
                                  comment: "Row sublabel explaining the oQ level tradeoff")) {
                 Popup(
                     selection: $oqLevel,
-                    width: 120,
+                    width: .controlCompact,
                     options: levelOptions
                 )
             }
@@ -264,12 +281,12 @@ private struct SourceModelSection: View {
         return opts
     }
 
-    // Mirrors the HTML <option>s. oQe keeps the same bit levels, but makes
-    // the output variant explicit in the picker, as the web UI does.
+    // Mirrors the HTML <option>s. oQe and oQh keep the same bit levels, but
+    // make the output variant explicit in the picker, as the web UI does.
     private var levelOptions: [PopupOption<Double>] {
         Self.levelValues.map { level in
             let number = level.rounded() == level ? String(Int(level)) : String(level)
-            return PopupOption(value: level, label: "oQ\(number)\(enhanced ? "e" : "")")
+            return PopupOption(value: level, label: "oQ\(number)\(variantSuffix)")
         }
     }
 
@@ -308,7 +325,7 @@ private struct EstimateStrip: View {
                              defaultValue: "Output size: ~\(outputSizeText)",
                              comment: "Estimate pill: predicted on-disk size of the quantized output. Placeholder is the formatted byte string"))
         }
-        .padding(.horizontal, 18)
+        .padding(.horizontal, 14)
         .padding(.top, 4)
         .padding(.bottom, 10)
     }
@@ -319,7 +336,7 @@ private struct EstimateStrip: View {
                 .font(.system(size: 10.5))
                 .foregroundStyle(theme.textTertiary)
             Text(text)
-                .font(.omlxText(11))
+                .font(.omlxText(DesignTokens.FontSize.subheadline))
                 .foregroundStyle(theme.textSecondary)
         }
     }
@@ -331,8 +348,10 @@ private struct AdvancedSection: View {
     @Binding var isOpen: Bool
     let selectedIsVLM: Bool
     let selectedHasMTP: Bool
+    let selectedHasEngram: Bool
     @Binding var textOnly: Bool
     @Binding var preserveMtp: Bool
+    @Binding var preserveNgram: Bool
     @Binding var dtype: String
 
     @Environment(\.omlxTheme) private var theme
@@ -349,7 +368,7 @@ private struct AdvancedSection: View {
                     Text(String(localized: "quant.advanced.title",
                                 defaultValue: "Advanced settings",
                                 comment: "Collapsible header for the Quantization advanced-settings block"))
-                        .font(.omlxText(11, weight: .semibold))
+                        .font(.omlxText(DesignTokens.FontSize.subheadline, weight: .semibold))
                         .foregroundStyle(theme.textSecondary)
                         .textCase(.uppercase)
                         .kerning(0.6)
@@ -373,7 +392,7 @@ private struct AdvancedSection: View {
                                              defaultValue: "Exclude vision encoder weights (~2-3% smaller, text-only output)",
                                              comment: "Toggle row sublabel: text-only quantization effect")
                         ) {
-                            Toggle("", isOn: $textOnly).labelsHidden().toggleStyle(.switch)
+                            RowSwitch(isOn: $textOnly)
                         }
                     }
 
@@ -389,10 +408,21 @@ private struct AdvancedSection: View {
                                      defaultValue: "Unavailable — source model has no MTP heads",
                                      comment: "Toggle row sublabel when MTP isn't supported by the chosen source")
                     ) {
-                        Toggle("", isOn: $preserveMtp)
-                            .labelsHidden()
-                            .toggleStyle(.switch)
+                        RowSwitch(isOn: $preserveMtp)
                             .disabled(!selectedHasMTP)
+                    }
+
+                    if selectedHasEngram {
+                        Row(
+                            label: String(localized: "quant.advanced.preserve_ngram.label",
+                                          defaultValue: "Keep original Engram tables",
+                                          comment: "Toggle row label: keep DeepSeek V4.1 Engram tables in FP8"),
+                            sublabel: String(localized: "quant.advanced.preserve_ngram.sub",
+                                             defaultValue: "Keep the Engram tables in FP8 instead of 4-bit (larger on disk)",
+                                             comment: "Toggle row sublabel: effect of keeping the original Engram tables")
+                        ) {
+                            RowSwitch(isOn: $preserveNgram)
+                        }
                     }
 
                     Row(
@@ -422,6 +452,8 @@ private struct AdvancedSection: View {
 /// intentionally sent rather than replaced with a client-specific path.
 private struct EnhancedQuantizationSection: View {
     @Binding var enabled: Bool
+    @Binding var hadamard: Bool
+    let supportsOqh: Bool
     @Binding var reuseCache: Bool
     @Binding var cachePath: String
     @Binding var strictCoverage: Bool
@@ -446,10 +478,23 @@ private struct EnhancedQuantizationSection: View {
                                  comment: "Toggle sublabel explaining what enabling oQe does"),
                 isLast: !enabled
             ) {
-                Toggle("", isOn: $enabled).labelsHidden().toggleStyle(.switch)
+                RowSwitch(isOn: $enabled)
             }
 
             if enabled {
+                if supportsOqh {
+                    Row(
+                        label: String(localized: "quant.enhanced.hadamard.label",
+                                      defaultValue: "Rotated codes (oQh)",
+                                      comment: "Toggle label that builds the oQh variant of an oQe model"),
+                        sublabel: String(localized: "quant.enhanced.hadamard.sub",
+                                         defaultValue: "Same size as oQe with lower error: weights are stored in a Hadamard-rotated basis with one scale per row. Needs the oQh kernels to run.",
+                                         comment: "Toggle sublabel explaining the oQh variant")
+                    ) {
+                        RowSwitch(isOn: $hadamard)
+                    }
+                }
+
                 Row(
                     label: String(localized: "quant.enhanced.reuse.label",
                                   defaultValue: "Reuse imatrix cache",
@@ -458,7 +503,7 @@ private struct EnhancedQuantizationSection: View {
                                      defaultValue: "Use a compatible cached imatrix when available; otherwise collect a new one.",
                                      comment: "Toggle sublabel for the oQe imatrix cache reuse option")
                 ) {
-                    Toggle("", isOn: $reuseCache).labelsHidden().toggleStyle(.switch)
+                    RowSwitch(isOn: $reuseCache)
                 }
 
                 Row(
@@ -475,7 +520,7 @@ private struct EnhancedQuantizationSection: View {
                                             defaultValue: "Automatic",
                                             comment: "Placeholder for an automatically selected oQe imatrix cache path"),
                         mono: true,
-                        width: 320
+                        width: .controlWide
                     )
                 }
 
@@ -488,33 +533,10 @@ private struct EnhancedQuantizationSection: View {
                                      comment: "Toggle sublabel for strict oQe imatrix coverage"),
                     isLast: true
                 ) {
-                    Toggle("", isOn: $strictCoverage).labelsHidden().toggleStyle(.switch)
+                    RowSwitch(isOn: $strictCoverage)
                 }
             }
         }
-    }
-}
-
-private struct EmptyModelsBanner: View {
-    @Environment(\.omlxTheme) private var theme
-
-    var body: some View {
-        HStack(spacing: 8) {
-            Image(systemName: "info.circle")
-                .font(.system(size: 11))
-                .foregroundStyle(theme.textTertiary)
-            Text(String(localized: "quant.empty_models",
-                        defaultValue: "No full-precision models found on disk. Download one from the Downloads tab first.",
-                        comment: "Banner shown when no full-precision models are available to quantize"))
-                .font(.omlxText(11.5))
-                .foregroundStyle(theme.textSecondary)
-            Spacer(minLength: 0)
-        }
-        .padding(10)
-        .background(theme.codeBg)
-        .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
-        .padding(.horizontal, 18)
-        .padding(.top, 6)
     }
 }
 
@@ -570,14 +592,14 @@ private struct QueueRow: View {
                     .font(.system(size: 12))
                     .foregroundStyle(theme.blueDot)
                 Text(task.outputName)
-                    .font(.omlxMono(12))
+                    .font(.omlxMono(DesignTokens.FontSize.callout))
                     .foregroundStyle(theme.text)
                     .lineLimit(1)
                     .truncationMode(.middle)
                 StatusChip(status: task.statusEnum)
                 Spacer(minLength: 4)
                 Text(elapsedText)
-                    .font(.omlxMono(11))
+                    .font(.omlxMono(DesignTokens.FontSize.subheadline))
                     .foregroundStyle(theme.textTertiary)
                 if task.statusEnum == .completed {
                     Button {
@@ -614,12 +636,12 @@ private struct QueueRow: View {
                 HStack(spacing: 8) {
                     if !task.phase.isEmpty {
                         Text(task.phase)
-                            .font(.omlxText(11))
+                            .font(.omlxText(DesignTokens.FontSize.subheadline))
                             .foregroundStyle(theme.textSecondary)
                     }
                     Spacer(minLength: 0)
                     Text(progressText)
-                        .font(.omlxMono(11))
+                        .font(.omlxMono(DesignTokens.FontSize.subheadline))
                         .foregroundStyle(theme.textTertiary)
                 }
             }
@@ -688,7 +710,7 @@ private struct StatusChip: View {
             }
         }()
         Text(cfg.1)
-            .font(.omlxText(10, weight: .semibold))
+            .font(.omlxText(DesignTokens.FontSize.caption, weight: .semibold))
             .foregroundStyle(cfg.0)
             .padding(.horizontal, 6)
             .padding(.vertical, 1)
@@ -754,7 +776,7 @@ private struct UploadRow: View {
                     .font(.system(size: 12))
                     .foregroundStyle(theme.blueDot)
                 Text(task.modelName)
-                    .font(.omlxMono(12))
+                    .font(.omlxMono(DesignTokens.FontSize.callout))
                     .foregroundStyle(theme.text)
                     .lineLimit(1)
                     .truncationMode(.middle)
@@ -793,18 +815,18 @@ private struct UploadRow: View {
                 ProgressBar(progress: max(0, min(task.progress / 100, 1)), colors: [Color(rgb24: 0xFF2D55), Color(rgb24: 0xAF52DE)])
                 HStack(spacing: 8) {
                     Text(task.repoId)
-                        .font(.omlxMono(11))
+                        .font(.omlxMono(DesignTokens.FontSize.subheadline))
                         .foregroundStyle(theme.textSecondary)
                         .lineLimit(1)
                         .truncationMode(.middle)
                     Spacer(minLength: 0)
                     Text("\(Int(task.progress.rounded()))%")
-                        .font(.omlxMono(11))
+                        .font(.omlxMono(DesignTokens.FontSize.subheadline))
                         .foregroundStyle(theme.textTertiary)
                 }
             } else if !task.repoId.isEmpty {
                 Text(task.repoId)
-                    .font(.omlxMono(11))
+                    .font(.omlxMono(DesignTokens.FontSize.subheadline))
                     .foregroundStyle(theme.textTertiary)
                     .lineLimit(1)
                     .truncationMode(.middle)
@@ -850,7 +872,7 @@ private struct UploadStatusChip: View {
             }
         }()
         Text(cfg.1)
-            .font(.omlxText(10, weight: .semibold))
+            .font(.omlxText(DesignTokens.FontSize.caption, weight: .semibold))
             .foregroundStyle(cfg.0)
             .padding(.horizontal, 6)
             .padding(.vertical, 1)
@@ -892,7 +914,7 @@ private struct UploadModalView: View {
                 Text(String(localized: "quant.upload_modal.title",
                             defaultValue: "Upload to Hugging Face",
                             comment: "Title of the upload-to-HF sheet"))
-                    .font(.omlxText(15, weight: .semibold))
+                    .font(.omlxText(DesignTokens.FontSize.title3, weight: .semibold))
                     .foregroundStyle(theme.text)
                 Text(task.outputName)
                     .font(.omlxMono(11.5))
@@ -973,7 +995,7 @@ private struct UploadModalView: View {
                             placeholder: "hf_…",
                             isSecure: true,
                             mono: true,
-                            width: 220
+                            width: .controlMedium
                         )
                         Button {
                             Task { await vm.validateUploadToken(client: client) }
@@ -1010,7 +1032,7 @@ private struct UploadModalView: View {
                     ) {
                         Popup(
                             selection: $vm.uploadNamespace,
-                            width: 220,
+                            width: .controlMedium,
                             options: namespaceOptions
                         )
                     }
@@ -1031,7 +1053,7 @@ private struct UploadModalView: View {
                         isLast: true
                     ) {
                         Text(vm.uploadNamespace.isEmpty ? "—" : "@\(vm.uploadNamespace)")
-                            .font(.omlxText(13, weight: .medium))
+                            .font(.omlxText(DesignTokens.FontSize.body, weight: .medium))
                             .foregroundStyle(theme.textSecondary)
                     }
                 }
@@ -1063,7 +1085,7 @@ private struct UploadModalView: View {
                             text: $repoName,
                             placeholder: "model-id",
                             mono: true,
-                            width: 240
+                            width: .controlMedium
                         )
                     }
                 }
@@ -1077,7 +1099,7 @@ private struct UploadModalView: View {
                                      comment: "Toggle row sublabel explaining the private flag"),
                     isLast: true
                 ) {
-                    Toggle("", isOn: $isPrivate).labelsHidden().toggleStyle(.switch)
+                    RowSwitch(isOn: $isPrivate)
                 }
             }
         }
@@ -1101,7 +1123,7 @@ private struct UploadModalView: View {
                 ) {
                     Popup(
                         selection: $readmeSourcePath,
-                        width: 260,
+                        width: .controlWide,
                         options: readmeOptions
                     )
                 }
@@ -1115,7 +1137,7 @@ private struct UploadModalView: View {
                                          comment: "Toggle row sublabel for the re-download notice"),
                         isLast: true
                     ) {
-                        Toggle("", isOn: $addRedownloadNotice).labelsHidden().toggleStyle(.switch)
+                        RowSwitch(isOn: $addRedownloadNotice)
                     }
                 } else {
                     // Trailing row stays flush even when the toggle is hidden.
@@ -1131,7 +1153,7 @@ private struct UploadModalView: View {
                         Text(String(localized: "quant.upload_modal.notice.off",
                                     defaultValue: "Off",
                                     comment: "Value text displayed when the re-download notice is unavailable"))
-                            .font(.omlxText(13, weight: .medium))
+                            .font(.omlxText(DesignTokens.FontSize.body, weight: .medium))
                             .foregroundStyle(theme.textTertiary)
                     }
                 }
@@ -1249,7 +1271,7 @@ private struct AboutSection: View {
                         Text(String(localized: "quant.about.title",
                                     defaultValue: "About oQ Quantization",
                                     comment: "Title of the collapsible About oQ Quantization card"))
-                            .font(.omlxText(13, weight: .semibold))
+                            .font(.omlxText(DesignTokens.FontSize.body, weight: .semibold))
                             .foregroundStyle(theme.text)
                         Text(String(localized: "quant.about.subtitle",
                                     defaultValue: "Compare standard oQ with oQe imatrix and how enhanced quantization works.",
@@ -1449,7 +1471,7 @@ private struct AboutSection: View {
 
     private func heading(_ value: String) -> some View {
         Text(value)
-            .font(.omlxText(13, weight: .semibold))
+            .font(.omlxText(DesignTokens.FontSize.body, weight: .semibold))
             .foregroundStyle(theme.text)
     }
 
@@ -1474,7 +1496,7 @@ private struct AboutSection: View {
     private func step(_ number: Int, title: String, body: String) -> some View {
         HStack(alignment: .top, spacing: 10) {
             Text("\(number)")
-                .font(.omlxText(10, weight: .semibold))
+                .font(.omlxText(DesignTokens.FontSize.caption, weight: .semibold))
                 .foregroundStyle(theme.textSecondary)
                 .frame(width: 20, height: 20)
                 .background(theme.rowSep)
@@ -1500,16 +1522,22 @@ private struct AboutSection: View {
 
 // MARK: - Keychain helper
 
-// Thin SecItem wrapper. Single account/service pair — the upload screen is
-// the only consumer right now, so we keep the surface small. All accesses
-// happen on the main actor (called from the VM); the SecItem APIs are
+// Thin SecItem wrapper. Each secret is a service/account `Item`; the
+// functions default to the HuggingFace upload token. The SecItem APIs are
 // thread-safe so we don't need additional locking.
 enum Keychain {
-    private static let service = "app.omlx.hf-upload"
-    private static let account = "huggingface-token"
+    struct Item: Sendable {
+        let service: String
+        let account: String
+
+        static let huggingFaceToken = Item(service: "app.omlx.hf-upload", account: "huggingface-token")
+        static let askAIRemoteKey = Item(service: "app.omlx.ask-ai-remote", account: "api-key")
+    }
 
     /// Returns the stored token or `nil` if no item exists / the read fails.
-    static func read() -> String? {
+    static func read(_ item: Item = .huggingFaceToken) -> String? {
+        let service = item.service
+        let account = item.account
         let query: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: service,
@@ -1530,8 +1558,10 @@ enum Keychain {
     /// Writes (or updates) the stored token. No-op on empty input so we
     /// don't accidentally clobber an existing entry with an empty string.
     @discardableResult
-    static func write(_ value: String) -> Bool {
+    static func write(_ value: String, to item: Item = .huggingFaceToken) -> Bool {
         guard let data = value.data(using: .utf8), !value.isEmpty else { return false }
+        let service = item.service
+        let account = item.account
         let baseQuery: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: service,
@@ -1551,7 +1581,9 @@ enum Keychain {
     }
 
     @discardableResult
-    static func delete() -> Bool {
+    static func delete(_ item: Item = .huggingFaceToken) -> Bool {
+        let service = item.service
+        let account = item.account
         let query: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: service,

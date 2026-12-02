@@ -10,20 +10,18 @@ machine. Mitigations: subprocess with timeout, memory limits via resource
 module, temp file cleanup. Users are warned in the UI before running.
 """
 
-import asyncio
 import json
 import logging
 import os
 import re
-import resource
 import subprocess
 import tempfile
 import time
 from pathlib import Path
-from typing import Any, Callable, Optional
 
-from .base import BaseBenchmark, BenchmarkResult, QuestionResult
+from .base import BaseBenchmark
 from .datasets import deterministic_sample, load_jsonl
+from .sandbox import limited_python_command
 
 logger = logging.getLogger(__name__)
 
@@ -66,16 +64,28 @@ def _extract_code(response: str) -> str:
     return "\n".join(code_lines) if code_lines else response.strip()
 
 
-def _set_resource_limits():
-    """Set resource limits for subprocess. Called via preexec_fn."""
-    try:
-        resource.setrlimit(resource.RLIMIT_AS, (EXEC_MEMORY_LIMIT_BYTES, EXEC_MEMORY_LIMIT_BYTES))
-    except (ValueError, resource.error):
-        pass
-    try:
-        resource.setrlimit(resource.RLIMIT_CPU, (EXEC_TIMEOUT_SECONDS + 5, EXEC_TIMEOUT_SECONDS + 5))
-    except (ValueError, resource.error):
-        pass
+# Starter signatures use typing names such as `List`.
+_FUNCTIONAL_PREAMBLE = "from typing import *\nimport json\n"
+
+
+def _entry_point(starter_code: str) -> str:
+    """Method a functional problem asks the model to implement."""
+    return re.search(r"def\s+(\w+)\s*\(", starter_code).group(1)
+
+
+def _functional_script(code: str, item: dict) -> str:
+    """Wrap a functional solution in a self-checking script."""
+    cases = json.dumps(list(zip(item["inputs"][:3], item["outputs"][:3])))
+    return (
+        f"{_FUNCTIONAL_PREAMBLE}\n{code}\n\n"
+        "_solution = Solution()\n"
+        f"for _raw, _expected in {cases}:\n"
+        "    _args = [json.loads(_line) for _line in _raw.split('\\n')]\n"
+        f"    _got = _solution.{_entry_point(item['starter_code'])}(*_args)\n"
+        "    if isinstance(_got, tuple):\n"
+        "        _got = list(_got)\n"
+        "    assert _got == json.loads(_expected)\n"
+    )
 
 
 def _execute_code(code: str, stdin_input: str = "") -> tuple[str, bool, str]:
@@ -92,12 +102,13 @@ def _execute_code(code: str, stdin_input: str = "") -> tuple[str, bool, str]:
 
     try:
         result = subprocess.run(
-            ["python3", tmp_path],
+            limited_python_command(
+                tmp_path, EXEC_MEMORY_LIMIT_BYTES, EXEC_TIMEOUT_SECONDS + 5
+            ),
             input=stdin_input,
             capture_output=True,
             text=True,
             timeout=EXEC_TIMEOUT_SECONDS,
-            preexec_fn=_set_resource_limits,
             env={
                 "PATH": os.environ.get("PATH", "/usr/bin:/usr/local/bin"),
                 "HOME": os.environ.get("HOME", "/tmp"),
@@ -124,6 +135,10 @@ class LiveCodeBenchBenchmark(BaseBenchmark):
 
     name = "livecodebench"
     quick_size = 100
+    auto_detect_thinking = False
+    blocking_scoring = True
+    expected_label = "(test cases)"
+    predicted_max_chars = 200
 
     async def load_dataset(self, sample_size: int = 0) -> list[dict]:
         """Load LiveCodeBench from bundled data."""
@@ -157,6 +172,7 @@ class LiveCodeBenchBenchmark(BaseBenchmark):
                 "outputs": outputs,
                 "difficulty": item.get("difficulty", ""),
                 "starter_code": item.get("starter_code", ""),
+                "testtype": test_cases[0].get("testtype", "stdin"),
             })
 
         logger.info(f"LiveCodeBench: loaded {len(normalized)} problems")
@@ -173,11 +189,21 @@ class LiveCodeBenchBenchmark(BaseBenchmark):
     def format_prompt(self, item: dict) -> list[dict[str, str]]:
         """Format as a coding problem prompt."""
         description = item["description"]
+        if item.get("testtype") == "functional":
+            instruction = (
+                "Implement the function in the signature below and return its result; "
+                "do not read from stdin or print to stdout."
+            )
+            signature = f"\nSignature:\n{item['starter_code']}\n"
+        else:
+            instruction = "Read input from stdin and print the output to stdout."
+            signature = ""
         prompt = (
             "Solve the following programming problem in Python. "
-            "Read input from stdin and print the output to stdout. "
+            f"{instruction} "
             "Provide only the complete Python code, no explanations.\n\n"
-            f"Problem:\n{description}\n\n"
+            f"Problem:\n{description}\n"
+            f"{signature}\n"
             "Solution:"
         )
         return [{"role": "user", "content": prompt}]
@@ -193,6 +219,10 @@ class LiveCodeBenchBenchmark(BaseBenchmark):
         """
         if not predicted.strip():
             return False
+
+        if item.get("testtype") == "functional":
+            _, success, _ = _execute_code(_functional_script(predicted, item))
+            return success
 
         inputs = item["inputs"][:3]
         outputs = item["outputs"][:3]
@@ -210,80 +240,3 @@ class LiveCodeBenchBenchmark(BaseBenchmark):
                 return False
 
         return True
-
-    async def run(
-        self,
-        engine: Any,
-        items: list[dict],
-        on_progress: Optional[Callable[[int, int], Any]] = None,
-        batch_size: int = 1,
-        sampling_kwargs: Optional[dict] = None,
-        enable_thinking: bool = False,
-    ) -> BenchmarkResult:
-        """Override run: generation is batched, code execution is sequential."""
-        results: list[QuestionResult] = []
-        correct = 0
-        start_time = time.time()
-        completed = 0
-
-        for batch_start in range(0, len(items), batch_size):
-            batch_end = min(batch_start + batch_size, len(items))
-            batch = items[batch_start:batch_end]
-            batch_time = time.time()
-
-            # Batch the generation phase
-            gen_tasks = [
-                self._eval_single(engine, item, batch_start + j, sampling_kwargs, enable_thinking)
-                for j, item in enumerate(batch)
-            ]
-            gen_results = await asyncio.gather(*gen_tasks)
-            gen_elapsed = time.time() - batch_time
-
-            # Code execution is sequential (subprocess safety)
-            for (
-                idx,
-                item,
-                response_text,
-                prompt_text,
-                _raw,
-                diagnostics,
-            ) in sorted(gen_results, key=lambda x: x[0]):
-                code, is_correct, question_status = self._classify_response(
-                    response_text, item, diagnostics
-                )
-                result_diagnostics = self._diagnostic_result_fields(diagnostics)
-                result_diagnostics["status"] = question_status
-
-                if is_correct:
-                    correct += 1
-
-                results.append(
-                    QuestionResult(
-                        question_id=str(item.get("id", idx)),
-                        correct=is_correct,
-                        expected="(test cases)",
-                        predicted=code[:200] + "..." if len(code) > 200 else code,
-                        time_seconds=gen_elapsed / len(batch),
-                        question_text=prompt_text,
-                        raw_response=response_text,
-                        category=self.get_category(item),
-                        **result_diagnostics,
-                    )
-                )
-
-            completed += len(batch)
-            if on_progress:
-                await on_progress(completed, len(items))
-
-        total_time = time.time() - start_time
-        total = len(items)
-
-        return BenchmarkResult(
-            benchmark_name=self.name,
-            accuracy=correct / total if total > 0 else 0.0,
-            total_questions=total,
-            correct_count=correct,
-            time_seconds=total_time,
-            question_results=results,
-            thinking_used=enable_thinking,
-        )

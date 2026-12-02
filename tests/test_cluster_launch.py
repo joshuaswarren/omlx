@@ -1,34 +1,38 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import io
+import itertools
 import json
 import platform
 import signal
 import stat
 import subprocess
 import sys
+import threading
+import time
 from dataclasses import replace
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
-from omlx.cluster import launch
+from omlx.cluster import launch, memory_guard
 from omlx.cluster.deployment import ClusterDeployment, ClusterHost
+from omlx.cluster.inference_worker import _execution_settings, _tensor_shard_options
 from omlx.cluster.launch import (
-    CudaFabricProbeHost,
     DistributedLaunchError,
     _available_launch_ports,
     _cluster_ssh_argv,
     _install_cluster_ssh_wrapper,
     _local_probe_versions,
     _local_runtime_versions,
+    _set_serve_release,
     build_mlx_launch_argv,
     discover_remote_python_executable,
     discover_remote_system_python,
     preflight_remote_hosts,
     probe_remote_host,
     probe_remote_system_host,
-    run_cuda_fabric_probe,
 )
 from omlx.cluster.models import CLUSTER_PROTOCOL_VERSION
 from omlx.cluster.planner import PipelineAssignment
@@ -52,6 +56,75 @@ def _deployment(model: str = "org/model") -> ClusterDeployment:
     )
 
 
+def test_stop_deployment_processes_sweeps_even_without_a_live_supervisor(
+    tmp_path, monkeypatch
+):
+    deployment = _deployment()
+    calls = []
+
+    def sweep(deployment_id, hosts, **kwargs):
+        calls.append((deployment_id, hosts, kwargs))
+        return []
+
+    monkeypatch.setattr(launch, "_sweep_rank_processes", sweep)
+
+    report = launch.stop_deployment_processes(deployment, state_dir=tmp_path)
+
+    assert report == {
+        "verified": True,
+        "deployment_id": deployment.deployment_id,
+        "ranks_checked": 2,
+        "manifest_retired": False,
+    }
+    assert calls[0][0] == deployment.deployment_id
+    assert calls[0][1] == [
+        {"rank": 0, "node_id": "local", "ssh": "127.0.0.1"},
+        {"rank": 1, "node_id": "studio", "ssh": "user@studio.local"},
+    ]
+    assert calls[0][2]["plan_hash"] == deployment.plan_hash
+
+
+def test_stop_deployment_processes_refuses_unverified_rank_exit(tmp_path, monkeypatch):
+    deployment = _deployment()
+    monkeypatch.setattr(
+        launch,
+        "_sweep_rank_processes",
+        lambda *_args, **_kwargs: ["rank 1 is still resident"],
+    )
+
+    with pytest.raises(launch.DistributedTeardownError, match="still resident"):
+        launch.stop_deployment_processes(deployment, state_dir=tmp_path)
+
+
+def test_serve_release_is_atomic_and_mirrored_to_remote(tmp_path):
+    calls = []
+
+    def runner(argv, **kwargs):
+        calls.append((argv, kwargs))
+        return subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
+
+    deployment = _deployment()
+    payload = {
+        "schema_version": 1,
+        "deployment_id": deployment.deployment_id,
+        "plan_hash": deployment.plan_hash,
+        "world_size": deployment.world_size,
+    }
+
+    _set_serve_release(deployment, tmp_path, payload, runner=runner)
+
+    marker = tmp_path / f"{deployment.deployment_id}-serve.json"
+    assert json.loads(marker.read_text()) == payload
+    assert stat.S_IMODE(marker.stat().st_mode) == 0o600
+    assert len(calls) == 1
+    assert "user@studio.local" in calls[0][0]
+
+    _set_serve_release(deployment, tmp_path, None, runner=runner)
+
+    assert not marker.exists()
+    assert len(calls) == 2
+
+
 def test_launcher_argv_keeps_model_as_one_argument(tmp_path):
     model = "org/model with spaces;$(touch nope)"
     deployment = _deployment(model)
@@ -64,6 +137,10 @@ def test_launcher_argv_keeps_model_as_one_argument(tmp_path):
         collective_port=32120,
         python_executable="/opt/omlx/bin/python",
         cwd=Path("/opt/omlx"),
+        control_host="10.0.0.1",
+        control_port=32140,
+        control_token="e" * 64,
+        load_timeout=2400.0,
     )
 
     assert argv[0] == "/opt/omlx/bin/python"
@@ -71,6 +148,11 @@ def test_launcher_argv_keeps_model_as_one_argument(tmp_path):
     assert argv[argv.index("--backend") + 1] == "ring"
     assert argv[argv.index("--starting-port") + 1] == "32120"
     assert argv[argv.index("--port") + 1] == "32100"
+    assert argv[argv.index("--load-timeout") + 1] == "2400.0"
+    assert argv[argv.index("--control-host") + 1] == "10.0.0.1"
+    assert argv[argv.index("--control-port") + 1] == "32140"
+    assert argv[argv.index("--control-token") + 1] == "e" * 64
+    assert argv[argv.index("--control-token") + 1] != deployment.plan_hash
     assert argv[argv.index("--plan-hash") + 1] == deployment.plan_hash
     assert argv[argv.index("--connections-per-ip") + 1] == "2"
     assert argv[argv.index("--execution-profile") + 1] == "balanced"
@@ -91,72 +173,22 @@ def test_launcher_rejects_overlapping_api_and_collective_ports(tmp_path):
         )
 
 
-def test_cuda_fabric_probe_launches_a_real_two_rank_nccl_job():
-    captured = {}
-
-    def runner(argv, *, timeout, env):
-        captured["argv"] = argv
-        captured["timeout"] = timeout
-        captured["hostfile"] = json.loads(
-            Path(argv[argv.index("--hostfile") + 1]).read_text()
-        )
-        assert env["SSH_ASKPASS_REQUIRE"] == "never"
-        rate = 3 * 1024**3
-        stdout = "\n".join(
-            json.dumps(
-                {
-                    "type": "nccl_fabric_result",
-                    "rank": rank,
-                    "world_size": 2,
-                    "payload_bytes_per_second": rate,
-                }
-            )
-            for rank in (0, 1)
-        )
-        return subprocess.CompletedProcess(argv, 0, stdout, "")
-
-    result = run_cuda_fabric_probe(
-        (
-            CudaFabricProbeHost(
-                "spark-a",
-                "spark-a.local",
-                ("192.168.100.1", "192.168.101.1"),
-                ("enp1s0f0np0", "enp2s0f0np0"),
-                ("mlx5_0", "mlx5_1"),
-            ),
-            CudaFabricProbeHost(
-                "spark-b",
-                "spark-b.local",
-                ("192.168.100.2", "192.168.101.2"),
-                ("enp1s0f0np0", "enp2s0f0np0"),
-                ("mlx5_0", "mlx5_1"),
-            ),
-        ),
-        python_executable="/opt/omlx/bin/python",
-        runner=runner,
-    )
-
-    assert result["verified"] is True
-    assert result["transport"] == "nccl"
-    assert result["payload_bytes_per_second"] == 3 * 1024**3
-    assert result["group_id"].startswith("connectx-")
-    assert captured["hostfile"]["backend"] == "nccl"
-    assert [host["ips"] for host in captured["hostfile"]["hosts"]] == [
-        ["192.168.100.1", "192.168.101.1"],
-        ["192.168.100.2", "192.168.101.2"],
-    ]
-    assert captured["argv"][captured["argv"].index("--backend") + 1] == "nccl"
-    assert "omlx.cluster.nccl_fabric_worker" in captured["argv"]
-
-
-def test_cuda_fabric_member_rejects_an_interface_shell_fragment():
-    with pytest.raises(ValueError, match="invalid interface"):
-        CudaFabricProbeHost(
-            "spark-a",
-            "spark-a.local",
-            ("192.168.100.1",),
-            ("eth0;touch-nope",),
-            ("mlx5_0",),
+def test_launcher_requires_an_explicit_random_control_token(tmp_path):
+    kwargs = {
+        "hostfile": (tmp_path / "hosts.json").resolve(),
+        "api_port": 32100,
+        "collective_port": 32120,
+        "python_executable": "/opt/omlx/bin/python",
+        "control_host": "10.0.0.1",
+        "control_port": 32140,
+    }
+    with pytest.raises(ValueError, match="host, port, and token"):
+        build_mlx_launch_argv(_deployment(), **kwargs)
+    with pytest.raises(ValueError, match="64 ASCII bytes"):
+        build_mlx_launch_argv(
+            _deployment(),
+            **kwargs,
+            control_token="public-plan-hash-is-not-a-secret",
         )
 
 
@@ -180,7 +212,7 @@ def test_launcher_selects_the_probed_python_path_for_each_rank(tmp_path):
     worker = argv[argv.index("--") + 1 :]
 
     assert worker[:2] == ["/bin/sh", "-c"]
-    assert '${MLX_RANK:-}' in worker[2]
+    assert "${MLX_RANK:-}" in worker[2]
     assert "/Applications/oMLX/python" in worker[2]
     assert "/opt/omlx/bin/python" in worker[2]
     assert worker[3:6] == [
@@ -199,6 +231,67 @@ def test_ring_launch_reserves_full_collective_port_span():
         collective_port,
         collective_port + sum(len(host.ips) for host in deployment.hosts),
     )
+
+
+def test_launch_ports_stay_below_the_ephemeral_window():
+    low, high = launch._SAFE_PORT_RANGE
+
+    for _ in range(8):
+        api_port, collective_port = _available_launch_ports(_deployment())
+        assert low <= api_port <= high
+        assert low <= collective_port <= high
+
+
+def test_reap_stale_remote_workers_kills_only_peer_workers(monkeypatch):
+    scanned = []
+    killed = []
+
+    def fake_scan(ssh_target, deployment_id, *, runner):
+        scanned.append((ssh_target, deployment_id))
+        return [4711, 4712], ""
+
+    def fake_kill(ssh_target, pid, *, grace, runner):
+        killed.append((ssh_target, pid))
+        return True
+
+    monkeypatch.setattr(launch, "_remote_deployment_worker_pids", fake_scan)
+    monkeypatch.setattr(launch, "_kill_remote_pid", fake_kill)
+
+    launch._reap_stale_remote_workers(_deployment())
+
+    assert scanned == [("user@studio.local", "cluster-test")]
+    assert killed == [("user@studio.local", 4711), ("user@studio.local", 4712)]
+
+
+@pytest.mark.parametrize(
+    ("scan", "message"),
+    [
+        ((None, "ssh transport broken"), "ssh transport broken"),
+        (([4711], ""), r"survived SIGKILL.*Reboot"),
+    ],
+)
+def test_reap_stale_remote_workers_blocks_launch(monkeypatch, scan, message):
+    monkeypatch.setattr(
+        launch, "_remote_deployment_worker_pids", lambda *_a, **_k: scan
+    )
+    monkeypatch.setattr(launch, "_kill_remote_pid", lambda *_a, **_k: False)
+
+    with pytest.raises(launch.DistributedLaunchError, match=message):
+        launch._reap_stale_remote_workers(_deployment())
+
+
+def test_remote_worker_scan_quotes_peer_stderr_when_output_is_not_json():
+    def runner(argv, **kwargs):
+        return subprocess.CompletedProcess(
+            argv, 0, stdout="", stderr="No user exists for uid 501"
+        )
+
+    pids, error = launch._remote_deployment_worker_pids(
+        "user@spark-a", "cluster-test", runner=runner
+    )
+
+    assert pids is None
+    assert "No user exists for uid 501" in error
 
 
 def test_supervisor_preserves_structured_peer_loss_reason():
@@ -221,6 +314,59 @@ def test_supervisor_preserves_structured_peer_loss_reason():
     assert supervisor.status().failure_reason == reason
     assert reason in supervisor._exit_detail(1)
     assert "generic launcher noise" not in supervisor._exit_detail(1)
+
+
+def test_rank_exit_detail_waits_for_rank_stderr_forwarded_after_the_exit_line():
+    supervisor = launch.DistributedJobSupervisor(_deployment(), preflight=False)
+    supervisor.process = SimpleNamespace(poll=lambda: None)
+
+    # mlx.launch prints the exit line before it forwards the rank's own stderr.
+    def launcher_stderr():
+        yield "[WARN] Node with rank 0 exited with code 1\n"
+        time.sleep(0.2)
+        yield "RuntimeError: JACCL side-channel helper stopped (status=1)\n"
+
+    reader = threading.Thread(
+        target=supervisor._drain,
+        args=(launcher_stderr(), supervisor._stderr, False),
+        daemon=True,
+    )
+    supervisor._readers.append(reader)
+    reader.start()
+
+    with pytest.raises(
+        launch.DistributedLaunchError,
+        match=r"(?s)rank 0 exited with code 1.*side-channel helper stopped",
+    ):
+        supervisor._wait_for_ready()
+
+
+def test_rank_exit_detail_includes_remote_rank_output_from_stdout():
+    supervisor = launch.DistributedJobSupervisor(_deployment(), preflight=False)
+    supervisor.process = SimpleNamespace(poll=lambda: None)
+
+    # Remote ranks run under ssh -tt, so their stderr reaches the launcher's stdout.
+    supervisor._drain(
+        io.StringIO(
+            f'{launch._EVENT_PREFIX}{{"type":"rank_ready","rank":0}}\n'
+            "ImportError: libcudart.so.13: cannot open shared object file\r\n"
+        ),
+        supervisor._stdout,
+        True,
+    )
+    supervisor._drain(
+        io.StringIO("[WARN] Node with rank 1 exited with code 1\n"),
+        supervisor._stderr,
+        False,
+    )
+
+    with pytest.raises(launch.DistributedLaunchError) as excinfo:
+        supervisor._wait_for_ready()
+
+    detail = str(excinfo.value)
+    assert "rank 1 exited with code 1" in detail
+    assert "ImportError: libcudart.so.13" in detail
+    assert launch._EVENT_PREFIX not in detail
 
 
 def test_supervisor_prefers_rank_marker_over_mlx_cleanup_traceback(monkeypatch):
@@ -275,7 +421,9 @@ def test_supervisor_collects_every_rank_ready_event():
     assert status["ranks"][1]["measured_weight_bytes"] == 11
 
 
-def test_supervisor_stop_kills_rank_left_after_launcher_exits(monkeypatch):
+def test_supervisor_stop_kills_rank_left_after_launcher_exits(
+    tmp_path, monkeypatch, mock_cluster_ssh
+):
     class Launcher:
         pid = 43210
         stdout = None
@@ -295,6 +443,7 @@ def test_supervisor_stop_kills_rank_left_after_launcher_exits(monkeypatch):
         _deployment(),
         preflight=False,
         stop_timeout=0.1,
+        state_dir=str(tmp_path),
     )
     launcher = Launcher()
     supervisor.process = launcher
@@ -312,6 +461,13 @@ def test_supervisor_stop_kills_rank_left_after_launcher_exits(monkeypatch):
         "killpg",
         lambda pgid, sig: signals.append((pgid, sig)),
     )
+    # The marker-pid sweep has its own tests below; here it would attempt
+    # real SSH to the fake "studio" host.
+    monkeypatch.setattr(
+        launch.DistributedJobSupervisor,
+        "_sweep_rank_leftovers",
+        lambda self, **_kw: [],
+    )
 
     supervisor.stop()
 
@@ -323,7 +479,9 @@ def test_supervisor_stop_kills_rank_left_after_launcher_exits(monkeypatch):
     assert supervisor.status().phase == "stopped"
 
 
-def test_supervisor_stop_reaps_group_when_launcher_already_exited(monkeypatch):
+def test_supervisor_stop_reaps_group_when_launcher_already_exited(
+    tmp_path, monkeypatch, mock_cluster_ssh
+):
     class Launcher:
         pid = 43211
         stdout = None
@@ -337,6 +495,7 @@ def test_supervisor_stop_reaps_group_when_launcher_already_exited(monkeypatch):
         _deployment(),
         preflight=False,
         stop_timeout=0.1,
+        state_dir=str(tmp_path),
     )
     supervisor.process = Launcher()
     signals = []
@@ -352,6 +511,11 @@ def test_supervisor_stop_reaps_group_when_launcher_already_exited(monkeypatch):
         "killpg",
         lambda pgid, sig: signals.append((pgid, sig)),
     )
+    monkeypatch.setattr(
+        launch.DistributedJobSupervisor,
+        "_sweep_rank_leftovers",
+        lambda self, **_kw: [],
+    )
 
     supervisor.stop()
 
@@ -359,9 +523,54 @@ def test_supervisor_stop_reaps_group_when_launcher_already_exited(monkeypatch):
     assert supervisor.process is None
 
 
-def test_remote_preflight_uses_prompt_free_noninteractive_ssh():
+def test_supervisor_stop_handles_reused_group_permission_error(
+    tmp_path, monkeypatch, mock_cluster_ssh
+):
+    class Launcher:
+        pid = 43212
+        stdout = None
+        stderr = None
+        returncode = 0
+
+        def poll(self):
+            return self.returncode
+
+    supervisor = launch.DistributedJobSupervisor(
+        _deployment(),
+        preflight=False,
+        stop_timeout=0.1,
+        state_dir=str(tmp_path),
+    )
+    supervisor.process = Launcher()
+    swept = []
+    monkeypatch.setattr(launch, "_process_group_alive", lambda _pgid: True)
+    monkeypatch.setattr(
+        launch.os,
+        "killpg",
+        lambda _pgid, _sig: (_ for _ in ()).throw(
+            PermissionError("Operation not permitted")
+        ),
+    )
+    monkeypatch.setattr(
+        launch.DistributedJobSupervisor,
+        "_sweep_rank_leftovers",
+        lambda self, **kwargs: swept.append(kwargs) or [],
+    )
+
+    supervisor.stop()
+
+    assert swept == [{"process_group": None}]
+    assert supervisor.process is None
+    assert supervisor.status().phase == "stopped"
+
+
+def test_remote_preflight_uses_prompt_free_noninteractive_ssh(monkeypatch):
     calls = []
     versions = _local_runtime_versions()
+    # The local rank measures live memory, which other test workers consume.
+    monkeypatch.setattr(
+        memory_guard, "ceiling_breakdown", lambda tier: {"hard_limit": 1024**4}
+    )
 
     def runner(argv, **kwargs):
         calls.append((argv, kwargs))
@@ -693,47 +902,6 @@ def test_peer_probe_rejects_protocol_drift():
         )
 
 
-def test_peer_probe_discovers_a_different_linux_python_path():
-    versions = _local_probe_versions()
-    status = {
-        "protocol_version": CLUSTER_PROTOCOL_VERSION,
-        "node": {"hostname": "spark-a"},
-        "runtime": {
-            "omlx_version": versions["omlx"],
-            "mlx_version": versions["mlx"],
-            "mlx_lm_version": versions["mlx-lm"],
-            "python_version": platform.python_version(),
-            "python_executable": "/opt/omlx/bin/python",
-        },
-        "transport": {},
-    }
-    commands = []
-
-    def runner(argv, **_kwargs):
-        command = argv[-1]
-        commands.append(command)
-        if "omlx.cli" in command and command.startswith("/opt/omlx/bin/python"):
-            return subprocess.CompletedProcess(argv, 0, json.dumps(status), "")
-        # Path-shaped candidates echo themselves (import os,omlx) so a
-        # launcher path survives discovery instead of being unwrapped to the
-        # bare interpreter it fronts.
-        if "import os,omlx" in command and command.startswith("/opt/omlx/bin/python"):
-            return subprocess.CompletedProcess(argv, 0, "/opt/omlx/bin/python\n", "")
-        return subprocess.CompletedProcess(argv, 127, "", "not found")
-
-    result = probe_remote_host(
-        "spark-a.local",
-        python_executable="/Applications/oMLX/python",
-        runner=runner,
-    )
-
-    assert result["runtime_compatible"] is True
-    assert commands[-1].startswith("/opt/omlx/bin/python")
-    assert result["status"]["runtime"]["python_executable"] == (
-        "/opt/omlx/bin/python"
-    )
-
-
 def test_peer_probe_preserves_packaged_cluster_wrapper_path():
     versions = _local_probe_versions()
     status = {
@@ -751,9 +919,10 @@ def test_peer_probe_preserves_packaged_cluster_wrapper_path():
 
     def runner(argv, **_kwargs):
         command = argv[-1]
-        if command.startswith(
-            "~/.omlx/bin/omlx-cluster-python"
-        ) and "import os,omlx" in command:
+        if (
+            command.startswith("~/.omlx/bin/omlx-cluster-python")
+            and "import os,omlx" in command
+        ):
             return subprocess.CompletedProcess(
                 argv,
                 0,
@@ -824,36 +993,7 @@ def test_remote_python_discovery_falls_back_to_packaged_source_launcher():
 
     assert discovered == "/Users/test/.omlx/bin/omlx-source-python"
     assert any(
-        command.startswith("~/.omlx/bin/omlx-source-python")
-        for command in commands
-    )
-
-
-def test_remote_python_discovery_finds_gui_bootstrapped_cuda_worker():
-    commands = []
-
-    def runner(argv, **_kwargs):
-        command = argv[-1]
-        commands.append(command)
-        if command.startswith("/opt/omlx-cluster-worker/venv/bin/python"):
-            return subprocess.CompletedProcess(
-                argv,
-                0,
-                "/opt/omlx-cluster-worker/venv/bin/python\n",
-                "",
-            )
-        return subprocess.CompletedProcess(argv, 127, "", "not found")
-
-    discovered = discover_remote_python_executable(
-        "cuda-worker-1",
-        preferred="/missing/python",
-        runner=runner,
-    )
-
-    assert discovered == "/opt/omlx-cluster-worker/venv/bin/python"
-    assert any(
-        command.startswith("/opt/omlx-cluster-worker/venv/bin/python")
-        for command in commands
+        command.startswith("~/.omlx/bin/omlx-source-python") for command in commands
     )
 
 
@@ -893,64 +1033,14 @@ def test_system_python_discovery_keeps_genuine_interpreter_failure():
         )
 
 
-def test_preinstall_cuda_host_remains_visible_but_not_runnable():
-    payload = {
-        "protocol_version": None,
-        "node": {
-            "hostname": "cuda-worker-1",
-            "accelerator": "cuda",
-            "physical_memory_bytes": 128 * 1024**3,
-            "distributed_backends": [],
-            "fabric_kind": "connectx-7",
-            "worker_runtime_ready": False,
-        },
-        "runtime": {
-            "python_executable": "/usr/bin/python3",
-            "omlx_version": "",
-            "mlx_version": "",
-            "mlx_lm_version": "",
-        },
-        "transport": {
-            "rdma": {
-                "devices": ["rocep1s0f1", "roceP2p1s0f1"],
-                "addresses": {
-                    "rocep1s0f1": "10.0.22.2",
-                    "roceP2p1s0f1": "10.0.23.2",
-                },
-            }
-        },
-    }
-
-    def runner(argv, **_kwargs):
-        command = argv[-1]
-        if "import sys; print(sys.executable)" in command:
-            return subprocess.CompletedProcess(argv, 0, "/usr/bin/python3\n", "")
-        if "worker_runtime_ready" in command:
-            return subprocess.CompletedProcess(argv, 0, json.dumps(payload), "")
-        return subprocess.CompletedProcess(argv, 1, "", "No module named 'omlx'")
-
-    result = probe_remote_system_host(
-        "cuda-worker-1",
-        preferred_python="/Applications/oMLX/python",
-        runner=runner,
-    )
-
-    assert result["ssh_reachable"] is True
-    assert result["bootstrap_required"] is True
-    assert result["runtime_compatible"] is False
-    assert result["status"]["node"]["accelerator"] == "cuda"
-    assert result["status"]["node"]["fabric_kind"] == "connectx-7"
-
-
 def test_peer_probe_falls_back_to_preinstall_hardware_inventory(monkeypatch):
     expected = {
         "ok": False,
-        "ssh": "cuda-worker-1",
+        "ssh": "studio",
         "ssh_reachable": True,
-        "status": {"node": {"accelerator": "cuda"}},
+        "status": {"node": {"hostname": "studio"}},
         "runtime_compatible": False,
         "runtime_mismatches": ["oMLX worker runtime is not installed"],
-        "bootstrap_required": True,
     }
     monkeypatch.setattr(
         launch,
@@ -966,7 +1056,7 @@ def test_peer_probe_falls_back_to_preinstall_hardware_inventory(monkeypatch):
     )
 
     result = probe_remote_host(
-        "cuda-worker-1",
+        "studio",
         python_executable="/Applications/oMLX/python",
         runner=lambda argv, **_kwargs: subprocess.CompletedProcess(
             argv, 1, "", "No module named 'omlx'"
@@ -982,12 +1072,11 @@ def test_peer_probe_keeps_legacy_packaged_worker_visible(monkeypatch):
         "ssh": "studio",
         "ssh_reachable": True,
         "status": {
-            "node": {"accelerator": "metal"},
+            "node": {"hostname": "studio"},
             "warnings": ["oMLX worker runtime is not installed on this node."],
         },
         "runtime_compatible": False,
         "runtime_mismatches": ["oMLX worker runtime is not installed"],
-        "bootstrap_required": True,
     }
     monkeypatch.setattr(
         launch,
@@ -1081,7 +1170,6 @@ def test_packaged_app_peer_is_runtime_ready_without_a_hand_made_shim():
     assert result["ok"] is True
     assert result["runtime_compatible"] is True
     assert result["runtime_mismatches"] == []
-    assert "bootstrap_required" not in result
     # The shim, not the bundled interpreter, must be carried forward: reusing
     # the raw binary loses the environment and fails the very next probe.
     assert result["status"]["runtime"]["python_executable"] == _PEER_SHIM
@@ -1159,7 +1247,7 @@ def _system_probe_runner(payload: dict, *, evidence: list[str]):
         command = argv[-1]
         if "import sys; print(sys.executable)" in command:
             return subprocess.CompletedProcess(argv, 0, "/usr/bin/python3\n", "")
-        if "worker_runtime_ready" in command:
+        if "worker_runtime_evidence" in command:
             body = json.loads(json.dumps(payload))
             body["node"]["worker_runtime_evidence"] = evidence
             return subprocess.CompletedProcess(argv, 0, json.dumps(body), "")
@@ -1170,7 +1258,7 @@ def _system_probe_runner(payload: dict, *, evidence: list[str]):
 
 _SYSTEM_PROBE_PAYLOAD = {
     "protocol_version": None,
-    "node": {"hostname": "studio", "accelerator": "metal"},
+    "node": {"hostname": "studio"},
     "runtime": {"python_executable": "/usr/bin/python3"},
     "transport": {},
     "warnings": [],
@@ -1184,7 +1272,6 @@ def test_preinstall_inventory_confirms_a_genuinely_absent_runtime():
         runner=_system_probe_runner(_SYSTEM_PROBE_PAYLOAD, evidence=[]),
     )
 
-    assert result["bootstrap_required"] is True
     assert result["runtime_compatible"] is False
     assert result["runtime_mismatches"] == ["oMLX worker runtime is not installed"]
     assert result["worker_runtime_evidence"] == []
@@ -1199,11 +1286,8 @@ def test_preinstall_inventory_will_not_claim_missing_when_omlx_is_installed():
         ),
     )
 
-    assert result["bootstrap_required"] is True
     assert result["runtime_compatible"] is False
-    assert result["runtime_mismatches"] == [
-        "oMLX worker runtime could not be verified"
-    ]
+    assert result["runtime_mismatches"] == ["oMLX worker runtime could not be verified"]
     assert result["worker_runtime_evidence"] == ["/Applications/oMLX.app"]
     assert result["status"]["warnings"] == [
         "oMLX is installed on this node but its worker runtime could not be run."
@@ -1338,7 +1422,10 @@ def _parsed_plan(deployment: ClusterDeployment, tmp_path):
 
 
 def test_prompt_cache_ssd_reaches_the_rank_and_scopes_its_directory(tmp_path):
-    from omlx.cluster.inference_worker import _prompt_cache_ssd_dir
+    from omlx.cluster.inference_worker import (
+        _drop_other_numerics_snapshots,
+        _prompt_cache_ssd_dir,
+    )
 
     deployment = _deployment()
     args, _plan_hash, _assignments = _parsed_plan(deployment, tmp_path)
@@ -1352,9 +1439,23 @@ def test_prompt_cache_ssd_reaches_the_rank_and_scopes_its_directory(tmp_path):
     rank0 = _prompt_cache_ssd_dir(args, rank=0)
     rank1 = _prompt_cache_ssd_dir(args, rank=1)
     assert rank0 is not None and rank1 is not None
-    assert rank0.endswith(f"{args.deployment_id}-rank-0")
-    assert rank1.endswith(f"{args.deployment_id}-rank-1")
+    assert rank0.endswith(f"{args.deployment_id}/{args.plan_hash}/rank-0")
+    assert rank1.endswith(f"{args.deployment_id}/{args.plan_hash}/rank-1")
     assert rank0 != rank1
+    # CED prefill states never restore into a run without it.
+    args.state_dir = str(tmp_path / "state")
+    ced = _prompt_cache_ssd_dir(args, rank=0, numerics="ced-prefill-1")
+    assert ced.endswith("/rank-0-ced-prefill-1")
+    # Starting with CED drops rank 0's other revisions, not other ranks'.
+    plan_dir = Path(ced).parent
+    for name in ("rank-0", "rank-0-ced-prefill-1", "rank-1", "rank-10-ced-prefill-1"):
+        (plan_dir / name).mkdir(parents=True)
+    _drop_other_numerics_snapshots(ced, rank=0)
+    assert sorted(path.name for path in plan_dir.iterdir()) == [
+        "rank-0-ced-prefill-1",
+        "rank-1",
+        "rank-10-ced-prefill-1",
+    ]
 
 
 def test_prompt_cache_ssd_can_be_turned_off(tmp_path):
@@ -1366,6 +1467,51 @@ def test_prompt_cache_ssd_can_be_turned_off(tmp_path):
         prompt_cache_ssd=False, state_dir=str(tmp_path), deployment_id="d"
     )
     assert _prompt_cache_ssd_dir(off, rank=0) is None
+
+
+def test_lightning_mtp_reaches_the_rank_load_settings(tmp_path):
+    from omlx.cluster.inference_worker import _mtp_load_settings
+
+    deployment = _deployment()
+    args, _plan_hash, _assignments = _parsed_plan(deployment, tmp_path)
+    assert _mtp_load_settings(args) is None
+
+    execution = replace(
+        deployment.execution, mtp=True, mtp_depth=3, mtp_fixed_depth=True
+    )
+    args, _plan_hash, _assignments = _parsed_plan(
+        replace(deployment, execution=execution), tmp_path
+    )
+    settings = _mtp_load_settings(args)
+    assert settings.mtp_enabled is True
+    assert settings.mtp_fixed_depth == 3
+    assert settings.mtp_adaptive_max_depth is None
+
+
+def test_v41_shard_options_reach_the_tensor_shard_loader(tmp_path):
+    deployment = _deployment()
+    args, _plan_hash, _assignments = _parsed_plan(deployment, tmp_path)
+    # Off, a model-owned tensor shard loader gets no options.
+    assert _tensor_shard_options(_execution_settings(args)) == {}
+
+    execution = replace(
+        deployment.execution,
+        ced_prefill=True,
+        a8_prefill=True,
+        a8_prefill_min_tokens=256,
+    )
+    args, _plan_hash, _assignments = _parsed_plan(
+        replace(deployment, execution=execution), tmp_path
+    )
+    assert _tensor_shard_options(_execution_settings(args)) == {
+        "ced_prefill": True,
+        "a8_prefill": True,
+        "a8_prefill_min_tokens": 256,
+    }
+    # Only an uneven plan sends its split.
+    uneven = SimpleNamespace(tensor_parallel_split=((5, 3), (25, 11)))
+    options = _tensor_shard_options(_execution_settings(args), uneven)
+    assert options["tensor_split"] == {"attention": [5, 3], "experts": [25, 11]}
 
 
 def test_the_node_role_reaches_the_rank_through_the_launched_argv(tmp_path):
@@ -1621,7 +1767,9 @@ def test_supervisor_reaps_remote_ranks_via_ssh_sigterm(monkeypatch, tmp_path):
         assert result.returncode == 0, result.stderr
         victim.wait(timeout=2.0)
         assert victim.poll() is not None
-        assert marker_file.exists()  # kept as crash evidence for _runtime_failure_reason
+        assert (
+            marker_file.exists()
+        )  # kept as crash evidence for _runtime_failure_reason
     finally:
         if victim.poll() is None:
             victim.kill()
@@ -1678,7 +1826,7 @@ def test_supervisor_reaps_remote_ranks_escalates_to_sigkill(monkeypatch, tmp_pat
         script = command.split("python3 -c ", 1)[1]
         import shlex as _shlex
 
-        script = _shlex.split(script)[0]
+        script = _shlex.split(script)[0].replace("monotonic()+3.0", "monotonic()+0.2")
         result = subprocess.run(
             [sys.executable, "-c", script],
             capture_output=True,
@@ -1687,7 +1835,9 @@ def test_supervisor_reaps_remote_ranks_escalates_to_sigkill(monkeypatch, tmp_pat
         assert result.returncode == 0, result.stderr
         victim.wait(timeout=5.0)
         assert victim.poll() is not None
-        assert marker_file.exists()  # kept as crash evidence for _runtime_failure_reason
+        assert (
+            marker_file.exists()
+        )  # kept as crash evidence for _runtime_failure_reason
     finally:
         if victim.poll() is None:
             victim.kill()
@@ -1809,3 +1959,502 @@ def test_supervisor_reap_rejects_mismatched_deployment_or_plan(monkeypatch, tmp_
     finally:
         victim.kill()
         victim.wait()
+
+
+def _fake_launcher(pid: int = 43210):
+    class Launcher:
+        stdout = None
+        stderr = None
+
+        def __init__(self):
+            self.pid = pid
+            self.returncode = None
+
+        def poll(self):
+            return self.returncode
+
+        def wait(self, timeout):
+            self.returncode = 0
+            return 0
+
+    return Launcher()
+
+
+def _rank_marker(pid: int, rank: int, *, phase: str = "ready") -> dict:
+    return {
+        "schema_version": 1,
+        "deployment_id": "cluster-test",
+        "model": "org/model",
+        "backend": "ring",
+        "plan_hash": "c" * 64,
+        "phase": phase,
+        "updated_at": "2026-08-17T00:00:00+00:00",
+        "pid": pid,
+        "rank": rank,
+        "world_size": 2,
+    }
+
+
+def test_supervisor_stop_retries_sigkill_once_then_succeeds(
+    tmp_path, monkeypatch, mock_cluster_ssh
+):
+    supervisor = launch.DistributedJobSupervisor(
+        _deployment(),
+        preflight=False,
+        stop_timeout=0.1,
+        state_dir=str(tmp_path),
+    )
+    launcher = _fake_launcher()
+    supervisor.process = launcher
+    signals = []
+    swept = []
+    waits = iter((False, False, True))
+
+    monkeypatch.setattr(launch, "_process_group_alive", lambda _pgid: True)
+    monkeypatch.setattr(
+        launch,
+        "_wait_for_process_group_exit",
+        lambda _pgid, _timeout: next(waits),
+    )
+    monkeypatch.setattr(
+        launch.os,
+        "killpg",
+        lambda pgid, sig: signals.append((pgid, sig)),
+    )
+    monkeypatch.setattr(
+        supervisor,
+        "_sweep_rank_leftovers",
+        lambda **_kw: swept.append(True) or [],
+    )
+
+    supervisor.stop()
+
+    assert signals == [
+        (launcher.pid, signal.SIGTERM),
+        (launcher.pid, signal.SIGKILL),
+        (launcher.pid, signal.SIGKILL),
+    ]
+    assert swept == [True]
+    assert supervisor.process is None
+    assert supervisor.status().phase == "stopped"
+
+
+def test_supervisor_stop_raises_and_keeps_state_when_group_survives(
+    tmp_path, monkeypatch, mock_cluster_ssh
+):
+    supervisor = launch.DistributedJobSupervisor(
+        _deployment(),
+        preflight=False,
+        stop_timeout=0.1,
+        state_dir=str(tmp_path),
+    )
+    launcher = _fake_launcher()
+    supervisor.process = launcher
+    supervisor._phase = "ready"
+    supervisor._write_launch_manifest()
+    signals = []
+    monkeypatch.setattr(launch, "_process_group_alive", lambda _pgid: True)
+    monkeypatch.setattr(
+        launch,
+        "_wait_for_process_group_exit",
+        lambda _pgid, _timeout: False,
+    )
+    monkeypatch.setattr(
+        launch.os,
+        "killpg",
+        lambda pgid, sig: signals.append((pgid, sig)),
+    )
+    monkeypatch.setattr(supervisor, "_sweep_rank_leftovers", lambda **_kw: [])
+    monkeypatch.setattr(
+        launch, "read_remote_marker", lambda *_a, **_k: (None, None, None, "")
+    )
+
+    with pytest.raises(launch.DistributedTeardownError) as excinfo:
+        supervisor.stop()
+
+    assert "could not be verified" in str(excinfo.value)
+    assert signals == [
+        (launcher.pid, signal.SIGTERM),
+        (launcher.pid, signal.SIGKILL),
+        (launcher.pid, signal.SIGKILL),
+    ]
+    # State is kept so a later stop() retries instead of dropping the job.
+    assert supervisor.process is launcher
+    assert supervisor.status().phase == "failed"
+    assert launch._launch_manifest_path(tmp_path, "cluster-test").exists()
+
+
+def test_supervisor_stop_raises_on_unkillable_leftover_rank(
+    tmp_path, monkeypatch, mock_cluster_ssh
+):
+    supervisor = launch.DistributedJobSupervisor(
+        _deployment(),
+        preflight=False,
+        stop_timeout=0.1,
+        state_dir=str(tmp_path),
+    )
+    launcher = _fake_launcher()
+    supervisor.process = launcher
+    monkeypatch.setattr(launch, "_process_group_alive", lambda _pgid: True)
+    monkeypatch.setattr(
+        launch,
+        "_wait_for_process_group_exit",
+        lambda _pgid, _timeout: True,
+    )
+    monkeypatch.setattr(launch.os, "killpg", lambda _pgid, _sig: None)
+    monkeypatch.setattr(
+        supervisor,
+        "_sweep_rank_leftovers",
+        lambda **_kw: ["rank 0 (local) pid 424242 survived SIGKILL"],
+    )
+
+    with pytest.raises(launch.DistributedTeardownError) as excinfo:
+        supervisor.stop()
+
+    assert "rank 0 (local) pid 424242 survived SIGKILL" in str(excinfo.value)
+    assert supervisor.process is launcher
+
+
+def test_verified_stop_writes_then_removes_launch_manifest(
+    tmp_path, monkeypatch, mock_cluster_ssh
+):
+    supervisor = launch.DistributedJobSupervisor(
+        _deployment(),
+        preflight=False,
+        stop_timeout=0.1,
+        state_dir=str(tmp_path),
+    )
+    launcher = _fake_launcher()
+    supervisor.process = launcher
+    supervisor.port = 18081
+    supervisor._write_launch_manifest()
+    manifest_path = launch._launch_manifest_path(tmp_path, "cluster-test")
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    assert manifest["deployment_id"] == "cluster-test"
+    assert manifest["plan_hash"] == "c" * 64
+    assert manifest["launcher_pid"] == launcher.pid
+    assert manifest["process_group"] == launcher.pid
+    assert manifest["coordinator_pid"] > 0
+    assert manifest["api_port"] == 18081
+    assert [host["rank"] for host in manifest["hosts"]] == [0, 1]
+
+    monkeypatch.setattr(launch, "_process_group_alive", lambda _pgid: True)
+    monkeypatch.setattr(
+        launch,
+        "_wait_for_process_group_exit",
+        lambda _pgid, _timeout: True,
+    )
+    monkeypatch.setattr(launch.os, "killpg", lambda _pgid, _sig: None)
+    monkeypatch.setattr(supervisor, "_sweep_rank_leftovers", lambda **_kw: [])
+
+    supervisor.stop()
+
+    assert not manifest_path.exists()
+    assert supervisor.status().phase == "stopped"
+
+
+def test_teardown_sweep_kills_leftover_local_rank_by_marker_pid(tmp_path, monkeypatch):
+    supervisor = launch.DistributedJobSupervisor(
+        _deployment(),
+        preflight=False,
+        state_dir=str(tmp_path),
+    )
+    marker_path = tmp_path / "cluster-test-rank-0.json"
+    marker_path.write_text(json.dumps(_rank_marker(424242, 0)), encoding="utf-8")
+    kills = []
+
+    def fake_kill(pid, sig):
+        # os.kill(pid, 0) liveness probes (also patched) are not kills.
+        if sig != 0:
+            kills.append((pid, sig))
+
+    monkeypatch.setattr(launch.os, "kill", fake_kill)
+    process = launch._LocalProcessState(
+        424242,
+        1,
+        424242,
+        "S",
+        1024,
+        "python -m omlx.cluster.inference_worker --deployment-id cluster-test",
+    )
+    monkeypatch.setattr(
+        launch,
+        "_read_local_process_table",
+        lambda: (
+            ((), "")
+            if any(sig == signal.SIGKILL for _, sig in kills)
+            else ((process,), "")
+        ),
+    )
+    # The pid stays "alive" until the SIGKILL lands.
+    monkeypatch.setattr(
+        launch,
+        "_pid_alive",
+        lambda _pid: not any(sig == signal.SIGKILL for _, sig in kills),
+    )
+    monkeypatch.setattr(launch, "marker_owner_is_live", lambda _marker: True)
+    monkeypatch.setattr(
+        launch,
+        "read_remote_marker",
+        lambda *_a, **_k: (None, None, None, ""),
+    )
+
+    failures = supervisor._sweep_rank_leftovers(kill_grace=0.01)
+
+    assert failures == []
+    assert kills == [
+        (424242, signal.SIGTERM),
+        (424242, signal.SIGKILL),
+    ]
+
+
+def test_teardown_sweep_reports_an_unkillable_rank(tmp_path, monkeypatch):
+    supervisor = launch.DistributedJobSupervisor(
+        _deployment(),
+        preflight=False,
+        state_dir=str(tmp_path),
+    )
+    marker_path = tmp_path / "cluster-test-rank-0.json"
+    marker_path.write_text(json.dumps(_rank_marker(424242, 0)), encoding="utf-8")
+    monkeypatch.setattr(launch.os, "kill", lambda _pid, _sig: None)
+    process = launch._LocalProcessState(
+        424242,
+        1,
+        424242,
+        "D",
+        1024,
+        "python -m omlx.cluster.inference_worker --deployment-id cluster-test",
+    )
+    monkeypatch.setattr(
+        launch,
+        "_read_local_process_table",
+        lambda: ((process,), ""),
+    )
+    monkeypatch.setattr(launch, "_pid_alive", lambda _pid: True)
+    monkeypatch.setattr(launch, "marker_owner_is_live", lambda _marker: True)
+    monkeypatch.setattr(
+        launch,
+        "read_remote_marker",
+        lambda *_a, **_k: (None, None, None, ""),
+    )
+
+    clock = itertools.count()
+    monkeypatch.setattr(
+        launch,
+        "time",
+        SimpleNamespace(monotonic=lambda: next(clock), sleep=lambda _seconds: None),
+    )
+
+    failures = supervisor._sweep_rank_leftovers(kill_grace=0.01)
+
+    assert any(
+        "pid 424242" in failure and "survived SIGKILL" in failure
+        for failure in failures
+    )
+    assert any("Reboot this Mac" in failure for failure in failures)
+
+
+def test_teardown_sweep_kills_live_remote_rank_over_ssh(tmp_path, monkeypatch):
+    supervisor = launch.DistributedJobSupervisor(
+        _deployment(),
+        preflight=False,
+        state_dir=str(tmp_path),
+    )
+    commands = []
+
+    class Result:
+        stdout = "gone\n"
+
+    monkeypatch.setattr(
+        launch,
+        "read_remote_marker",
+        lambda *_a, **_k: (_rank_marker(535353, 1), True, 0.0, ""),
+    )
+    monkeypatch.setattr(
+        launch,
+        "_run_cluster_ssh",
+        lambda target, command, **kw: commands.append((target, command)) or Result(),
+    )
+
+    failures = supervisor._sweep_rank_leftovers(kill_grace=0.01)
+
+    assert failures == []
+    assert len(commands) == 1
+    target, command = commands[0]
+    assert target == "user@studio.local"
+    assert "kill -TERM 535353" in command
+    assert "kill -KILL 535353" in command
+
+
+def test_teardown_sweep_ignores_foreign_deployment_markers(tmp_path, monkeypatch):
+    supervisor = launch.DistributedJobSupervisor(
+        _deployment(),
+        preflight=False,
+        state_dir=str(tmp_path),
+    )
+    foreign = _rank_marker(424242, 0) | {"deployment_id": "other-deployment"}
+    (tmp_path / "other-deployment-rank-0.json").write_text(
+        json.dumps(foreign), encoding="utf-8"
+    )
+    kills = []
+    monkeypatch.setattr(
+        launch.os,
+        "kill",
+        # os.kill(pid, 0) liveness probes (also patched) are not kills.
+        lambda pid, sig: kills.append((pid, sig)) if sig != 0 else None,
+    )
+    monkeypatch.setattr(launch, "_pid_alive", lambda _pid: True)
+    monkeypatch.setattr(launch, "marker_owner_is_live", lambda _marker: True)
+    monkeypatch.setattr(
+        launch,
+        "read_remote_marker",
+        lambda *_a, **_k: (None, None, None, ""),
+    )
+
+    assert supervisor._sweep_rank_leftovers(kill_grace=0.01) == []
+    assert kills == []
+
+
+def test_reap_orphaned_launches_reaps_ranks_of_a_dead_coordinator(
+    tmp_path, monkeypatch
+):
+    deployment = _deployment()
+    launch._write_launch_manifest(
+        tmp_path, deployment, launcher_pid=433000, api_port=18081
+    )
+    marker_path = tmp_path / "cluster-test-rank-0.json"
+    marker_path.write_text(json.dumps(_rank_marker(424243, 0)), encoding="utf-8")
+    kills = []
+
+    def fake_kill(pid, sig):
+        # os.kill(pid, 0) liveness probes (also patched) are not kills.
+        if sig != 0:
+            kills.append((pid, sig))
+
+    coordinator_pid = json.loads(
+        launch._launch_manifest_path(tmp_path, "cluster-test").read_text(
+            encoding="utf-8"
+        )
+    )["coordinator_pid"]
+    monkeypatch.setattr(launch.os, "kill", fake_kill)
+    process = launch._LocalProcessState(
+        424243,
+        1,
+        424243,
+        "S",
+        1024,
+        "python -m omlx.cluster.inference_worker --deployment-id cluster-test",
+    )
+    monkeypatch.setattr(
+        launch,
+        "_read_local_process_table",
+        lambda: (
+            ((), "")
+            if any(sig == signal.SIGKILL for _, sig in kills)
+            else ((process,), "")
+        ),
+    )
+    # The crashed coordinator and its launcher are gone; the rank pid lives.
+    monkeypatch.setattr(
+        launch,
+        "_pid_alive",
+        lambda pid: (
+            pid not in (coordinator_pid, 433000)
+            and not any(sig == signal.SIGKILL for _, sig in kills)
+        ),
+    )
+    monkeypatch.setattr(launch, "_process_group_alive", lambda _pgid: False)
+    monkeypatch.setattr(launch, "marker_owner_is_live", lambda _marker: True)
+    monkeypatch.setattr(
+        launch,
+        "read_remote_marker",
+        lambda *_a, **_k: (None, None, None, ""),
+    )
+
+    report = launch.reap_orphaned_launches(tmp_path, kill_grace=0.01)
+
+    assert report["reaped"] == ["cluster-test"]
+    assert report["failures"] == []
+    assert kills == [
+        (424243, signal.SIGTERM),
+        (424243, signal.SIGKILL),
+    ]
+    assert not launch._launch_manifest_path(tmp_path, "cluster-test").exists()
+
+
+def test_reap_orphaned_launches_leaves_an_active_job_alone(tmp_path, monkeypatch):
+    launch._write_launch_manifest(
+        tmp_path, _deployment(), launcher_pid=433000, api_port=18081
+    )
+    kills = []
+    monkeypatch.setattr(launch.os, "kill", lambda pid, sig: kills.append((pid, sig)))
+    monkeypatch.setattr(launch, "_pid_alive", lambda _pid: True)
+    monkeypatch.setattr(launch, "_process_group_alive", lambda _pgid: True)
+
+    report = launch.reap_orphaned_launches(tmp_path, kill_grace=0.01)
+
+    assert report["active"] == ["cluster-test"]
+    assert report["reaped"] == []
+    assert kills == []
+    assert launch._launch_manifest_path(tmp_path, "cluster-test").exists()
+
+
+def test_peer_probe_stops_immediately_on_ssh_auth_failure():
+    calls = []
+
+    def runner(argv, **kwargs):
+        calls.append(argv)
+        return subprocess.CompletedProcess(
+            argv, 255, stdout="", stderr="Permission denied (publickey)."
+        )
+
+    with pytest.raises(DistributedLaunchError, match="Permission denied"):
+        probe_remote_host("worker@example.invalid", runner=runner)
+    assert len(calls) == 1
+
+
+@pytest.mark.parametrize("local_failure", [False, True])
+def test_local_only_teardown_never_contacts_remote_peer(
+    tmp_path, monkeypatch, local_failure
+):
+    calls = []
+
+    def sweep(deployment_id, hosts, **kwargs):
+        calls.append(hosts)
+        return ["local worker survived"] if local_failure else []
+
+    def no_ssh(*args, **kwargs):
+        pytest.fail("local-only removal must not contact a remote Mac")
+
+    monkeypatch.setattr(launch, "_sweep_rank_processes", sweep)
+    if local_failure:
+        with pytest.raises(
+            launch.DistributedTeardownError, match="local worker survived"
+        ):
+            launch.stop_deployment_processes(
+                _deployment(), state_dir=tmp_path, runner=no_ssh, local_only=True
+            )
+    else:
+        result = launch.stop_deployment_processes(
+            _deployment(), state_dir=tmp_path, runner=no_ssh, local_only=True
+        )
+        assert result["ranks_checked"] == 1
+    assert calls == [[{"rank": 0, "node_id": "local", "ssh": "127.0.0.1"}]]
+
+
+def test_supervisor_local_stop_skips_remote_reaping(tmp_path, monkeypatch):
+    supervisor = launch.DistributedJobSupervisor(
+        _deployment(), preflight=False, state_dir=str(tmp_path)
+    )
+    monkeypatch.setattr(
+        supervisor,
+        "_reap_remote_ranks",
+        lambda: pytest.fail("remote reaping attempted"),
+    )
+    monkeypatch.setattr(
+        launch,
+        "_run_cluster_ssh",
+        lambda *_a, **_k: pytest.fail("remote serve gate cleared over SSH"),
+    )
+    supervisor.stop(local_only=True)
+    assert supervisor.process is None

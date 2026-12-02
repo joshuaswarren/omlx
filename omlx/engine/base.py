@@ -4,18 +4,22 @@ Base engine interface for oMLX inference.
 """
 
 import asyncio
+import hashlib
 import logging
 import threading
 import time
 import uuid
 from abc import ABC, abstractmethod
+from collections import OrderedDict
 from dataclasses import dataclass, field
 from typing import Any, AsyncIterator, Dict, List, Optional
 
 import mlx.core as mx
 
 from omlx.engine_core import get_mlx_executor
+from omlx.request import TokenLogprob
 
+logger = logging.getLogger(__name__)
 _preflight_logger = logging.getLogger("omlx.engine.preflight")
 
 _PREFLIGHT_CLEANUP_WAIT_TIMEOUT_S = 4.0
@@ -27,6 +31,22 @@ _PREFLIGHT_CLEANUP_POLL_INTERVAL_S = 0.05
 # runtime condition — so once-per-pair is enough to alert oncall
 # without flooding the journal at request rate.
 _PREFLIGHT_UNREACHABLE_WARNED: set[tuple[str, str]] = set()
+
+
+async def _close_engine_core(engine) -> bool:
+    """Finish off-loop close even when its caller is cancelled.
+
+    Return cancellation to the wrapper so it can clear its references first.
+    """
+    task = asyncio.create_task(asyncio.to_thread(engine.close))
+    cancelled = False
+    while not task.done():
+        try:
+            await asyncio.shield(task)
+        except asyncio.CancelledError:
+            cancelled = True
+    task.result()
+    return cancelled
 
 
 def _clear_teardown_references(
@@ -151,6 +171,19 @@ async def _run_scheduler_preflight_with_cleanup_retry(
             await asyncio.sleep(_PREFLIGHT_CLEANUP_POLL_INTERVAL_S)
             continue
 
+        # An idle scheduler has no step boundary to refresh its executor-owned
+        # MLX active-memory sample. If that stale sample is the only reason the
+        # first estimate requested eviction, re-measure once before evicting.
+        if (
+            getattr(eviction_request, "stale_usage", False) is True
+            and executor is not None
+        ):
+            refresh_usage = getattr(scheduler, "refresh_route_preflight_usage", None)
+            if callable(refresh_usage):
+                loop = asyncio.get_running_loop()
+                await loop.run_in_executor(executor, refresh_usage)
+                continue
+
         # Dropping the last Request/KV references and clearing MLX's pool do
         # not make macOS phys_footprint settle atomically. Once a transient
         # rejection has observed pending cleanup, keep re-measuring for the
@@ -181,6 +214,14 @@ async def _run_scheduler_preflight_with_cleanup_retry(
                 eviction_request.request_id,
             )
             await eviction_callback(eviction_request)
+            # The pool re-measures after eviction/reclaim, but its reading
+            # does not update this scheduler's cached MLX sample. Refresh
+            # even when the callback reports no action: it may already see
+            # enough headroom while this scheduler still charges old bytes.
+            refresh_usage = getattr(scheduler, "refresh_route_preflight_usage", None)
+            if executor is not None and callable(refresh_usage):
+                loop = asyncio.get_running_loop()
+                await loop.run_in_executor(executor, refresh_usage)
         scheduler.preflight_or_raise(
             num_prompt_tokens=num_prompt_tokens,
             request_id=request_id,
@@ -206,6 +247,8 @@ class GenerationOutput:
     finished: bool = True
     # For tool calling (Harmony and other models)
     tool_calls: Optional[List[Dict[str, Any]]] = None
+    # Per-token logprobs: the new tokens when streaming, all tokens otherwise.
+    logprobs: Optional[List[TokenLogprob]] = None
     # Prefix cache stats
     cached_tokens: int = 0
     # Optional engine-native throughput stats. Diffusion models report
@@ -234,6 +277,147 @@ class BaseEngine(ABC):
     Both SimpleEngine and BatchedEngine implement this interface,
     allowing the server to use either without code changes.
     """
+
+    @property
+    def supports_early_tool_call_streaming(self) -> bool:
+        """Whether Chat may parse raw tool envelopes before engine finish.
+
+        Default-false by design. An engine may opt in only when its underlying
+        producer cannot also return authoritative structured ``tool_calls`` for
+        the same stream; otherwise the API layer cannot safely emit before the
+        terminal output arrives.
+        """
+
+        return False
+
+    @property
+    def supports_logprobs(self) -> bool:
+        """Whether chat outputs can carry per-token logprobs."""
+        return False
+
+    def _generation_prompt_text(
+        self,
+        chat_template_kwargs: Optional[Dict[str, Any]],
+        is_partial: Optional[bool],
+    ) -> tuple[Optional[str], bool]:
+        """Return ``(suffix, persists)`` for the template's generation prompt.
+
+        ``persists`` is True when an assistant turn followed by a user turn still
+        renders that suffix, so cache state past it stays reusable. Memoized.
+        """
+        render = getattr(self, "_apply_chat_template", None)
+        if is_partial or not callable(render):
+            return None, False
+        key = repr(sorted((chat_template_kwargs or {}).items(), key=repr))
+        cache = self.__dict__.setdefault("_generation_prompt_cache", {})
+        if key in cache:
+            return cache[key]
+        suffix: Optional[str] = None
+        persists = False
+        try:
+            probe = [{"role": "user", "content": "probe"}]
+            with_prompt = render(
+                [dict(m) for m in probe],
+                None,
+                chat_template_kwargs=chat_template_kwargs,
+                is_partial=False,
+            )
+            without = render(
+                [dict(m) for m in probe],
+                None,
+                chat_template_kwargs=chat_template_kwargs,
+                is_partial=False,
+                add_generation_prompt=False,
+            )
+            if (
+                isinstance(with_prompt, str)
+                and isinstance(without, str)
+                and len(without) < len(with_prompt)
+                and with_prompt.startswith(without)
+            ):
+                suffix = with_prompt[len(without) :]
+                # The reply must sit before a later user turn: templates
+                # keep reasoning only on the final assistant turn.
+                history = render(
+                    [dict(m) for m in probe]
+                    + [
+                        {"role": "assistant", "content": "reply"},
+                        {"role": "user", "content": "next"},
+                    ],
+                    None,
+                    chat_template_kwargs=chat_template_kwargs,
+                    is_partial=False,
+                    add_generation_prompt=False,
+                )
+                persists = isinstance(history, str) and history.startswith(with_prompt)
+        except Exception as e:
+            logger.debug(f"Generation prompt suffix calc failed: {e}")
+        if len(cache) >= 16:
+            cache.clear()
+        cache[key] = (suffix, persists)
+        return suffix, persists
+
+    def _system_prefix_ids(
+        self,
+        messages: List[Dict[str, Any]],
+        tools: Optional[List[Dict[str, Any]]],
+        chat_template_kwargs: Optional[Dict[str, Any]],
+    ) -> Optional[List[int]]:
+        """Return token ids of the leading system block as rendered before any user.
+
+        Requests that differ only after it share these tokens. Returns None the
+        first time a block is seen: a one-off system prompt is not worth a
+        shared snapshot.
+        """
+        render = getattr(self, "_apply_chat_template", None)
+        if not callable(render):
+            return None
+        head = []
+        for message in messages:
+            if message.get("role") not in ("system", "developer"):
+                break
+            head.append(dict(message))
+        if not head and not tools:
+            return None
+        key = hashlib.blake2b(
+            repr(
+                (head, tools, sorted((chat_template_kwargs or {}).items(), key=repr))
+            ).encode(),
+            digest_size=16,
+        ).digest()
+        cache = self.__dict__.setdefault("_system_prefix_cache", OrderedDict())
+        if key not in cache:
+            cache[key] = False  # Seen once, not rendered yet.
+            if len(cache) > 32:
+                cache.popitem(last=False)
+            return None
+        cache.move_to_end(key)
+        if cache[key] is not False:
+            return cache[key]
+        ids: Optional[List[int]] = None
+        try:
+            # Two probe users: the rendered texts agree up to the user content.
+            a, b = (
+                render(
+                    [dict(m) for m in head] + [{"role": "user", "content": probe}],
+                    tools,
+                    chat_template_kwargs=chat_template_kwargs,
+                    is_partial=False,
+                    add_generation_prompt=False,
+                )
+                for probe in ("A", "B")
+            )
+            if isinstance(a, str) and isinstance(b, str):
+                n = next(
+                    (i for i, (x, y) in enumerate(zip(a, b)) if x != y),
+                    min(len(a), len(b)),
+                )
+                if n:
+                    ids = list(self.tokenizer.encode(a[:n]))
+        except Exception as e:
+            logger.debug(f"System prefix calc failed: {e}")
+        cache[key] = ids
+        return ids
 
     @property
     @abstractmethod
@@ -425,6 +609,10 @@ class BaseEngine(ABC):
         """
         return False
 
+    def active_request_count(self) -> int:
+        """Return the number of in-flight requests (0/1 unless overridden)."""
+        return 1 if self.has_active_requests() else 0
+
     @abstractmethod
     def get_stats(self) -> Dict[str, Any]:
         """Get engine statistics.
@@ -472,12 +660,30 @@ class BaseEngine(ABC):
         """
         return None
 
+    async def tokenize_chat(
+        self,
+        messages: list[dict[str, Any]],
+        tools: list[dict] | None = None,
+        chat_template_kwargs: dict[str, Any] | None = None,
+        is_partial: bool | None = None,
+        add_generation_prompt: bool | None = None,
+        add_special_tokens: bool | None = None,
+    ) -> list[int]:
+        """Return the prompt token IDs that ``chat()`` submits for ``messages``.
+
+        ``add_generation_prompt`` overrides the partial-derived default.
+        ``add_special_tokens=None`` keeps the engine's own generation behavior.
+        """
+        raise NotImplementedError(
+            f"{type(self).__name__} does not support chat tokenization"
+        )
+
 
 class ActivityTrackingMixin:
     """In-flight operation tracking for admin visibility.
 
     Engines that don't run requests through a Scheduler (non-streaming
-    engines, DFlashEngine) have no scheduler snapshot for the admin
+    and external engines) have no scheduler snapshot for the admin
     Active Models card to read, so they track their own operations here
     and expose them via get_activity_snapshot().
     """
@@ -492,6 +698,11 @@ class ActivityTrackingMixin:
         """Check if the engine has active in-flight requests."""
         with self._active_lock:
             return self._active_count > 0
+
+    def active_request_count(self) -> int:
+        """Return the number of tracked in-flight operations."""
+        with self._active_lock:
+            return self._active_count
 
     def _reset_activity_tracking(self) -> None:
         """Clear the in-flight activity counter + records on engine teardown.
@@ -622,6 +833,9 @@ class BaseNonStreamingEngine(ActivityTrackingMixin, ABC):
     These engines compute outputs in a single forward pass and don't
     support streaming or chat completion interfaces.
     """
+
+    def set_memory_soft_limit(self, soft_limit_bytes: int) -> None:
+        """Receive the enforcer's soft watermark; override when needed."""
 
     @property
     @abstractmethod

@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""HTTP contracts for scheduler admission backpressure."""
+"""Verify SchedulerQueueFullError maps to HTTP 503 + Retry-After in server.py."""
 
 import asyncio
 import http.client
@@ -11,43 +11,19 @@ from collections import deque
 from unittest.mock import AsyncMock, MagicMock
 
 import uvicorn
-from fastapi import FastAPI
+from fastapi import FastAPI, Request
 from fastapi.testclient import TestClient
 from starlette.background import BackgroundTask
 from starlette.responses import StreamingResponse
 
 from omlx.engine.base import AdmissionReservation
 from omlx.exceptions import SchedulerQueueFullError
-from omlx.request import Request, SamplingParams
+from omlx.request import Request as OmlxRequest, SamplingParams
 from omlx.scheduler import Scheduler, SchedulerConfig
 
 
-def _register_handler(app: FastAPI) -> None:
-    import omlx.server as server
-
-    app.add_exception_handler(
-        SchedulerQueueFullError,
-        server.scheduler_queue_full_handler,
-    )
-
-
-def _build_error_app() -> FastAPI:
-    app = FastAPI()
-    _register_handler(app)
-
-    @app.get("/v1/raise")
-    def raise_queue_full():
-        raise SchedulerQueueFullError(current_depth=32, max_depth=32)
-
-    @app.get("/health/raise")
-    def raise_queue_full_health():
-        raise SchedulerQueueFullError(current_depth=33, max_depth=32)
-
-    return app
-
-
-def _request(request_id: str) -> Request:
-    return Request(
+def _request(request_id: str) -> OmlxRequest:
+    return OmlxRequest(
         request_id=request_id,
         prompt=[1, 2, 3],
         prompt_token_ids=[1, 2, 3],
@@ -64,37 +40,88 @@ def _scheduler() -> Scheduler:
     scheduler.prefilling = deque()
     scheduler.requests = {}
     scheduler.block_aware_cache = object()
-    scheduler._serialize_llama4_requests = False
+    scheduler._serialize_requests = False
     scheduler._generation_overflow_recovery_ids = set()
     scheduler._admission_lock = threading.Lock()
     scheduler._admission_request_ids = set()
+    scheduler._pending_memory_requeue = False
+    scheduler._memory_requeue_ids = set()
+    scheduler._abort_keep_cache_ids = set()
+    scheduler.moe_offload_stats = None
+    scheduler._ssd_prefetches = {}
+    scheduler._boundary_snapshot_required = None
+    scheduler.model = None
     return scheduler
 
 
-class TestQueueFullHandler:
-    def test_returns_503_with_retry_after(self):
-        with TestClient(_build_error_app()) as client:
-            response = client.get("/v1/raise")
+def _build_test_app():
+    """Build a minimal FastAPI app that re-uses the same exception handler.
 
-        assert response.status_code == 503
-        assert response.headers.get("Retry-After") == "1"
+    Importing omlx.server would pull in heavy server-state init. We pluck the
+    handler function out of the module and register it against a fresh app
+    so the test stays fast and free of state.
+    """
+    import omlx.server as srv
+
+    app = FastAPI()
+    app.add_exception_handler(
+        SchedulerQueueFullError, srv.scheduler_queue_full_handler
+    )
+
+    @app.get("/v1/raise")
+    def raise_queue_full():
+        raise SchedulerQueueFullError(current_depth=32, max_depth=32)
+
+    @app.get("/health/raise")
+    def raise_queue_full_health():
+        raise SchedulerQueueFullError(current_depth=33, max_depth=32)
+
+    @app.get("/v1/raise-late")
+    async def raise_queue_full_late(request: Request):
+        async def reject():
+            await asyncio.sleep(0.05)
+            raise SchedulerQueueFullError(current_depth=32, max_depth=32)
+
+        return await srv._json_response_or_keepalive(request, reject())
+
+    return app
+
+
+class TestQueueFullHandler:
+    def test_returns_503(self):
+        with TestClient(_build_test_app()) as client:
+            resp = client.get("/v1/raise")
+        assert resp.status_code == 503
+
+    def test_has_retry_after_header(self):
+        with TestClient(_build_test_app()) as client:
+            resp = client.get("/v1/raise")
+        assert resp.headers.get("Retry-After") == "1"
 
     def test_api_route_uses_openai_error_body(self):
-        with TestClient(_build_error_app()) as client:
-            response = client.get("/v1/raise")
-
-        body = response.json()
+        with TestClient(_build_test_app()) as client:
+            resp = client.get("/v1/raise")
+        body = resp.json()
+        # _openai_error_body wraps in {"error": {...}}
         assert "error" in body
         assert "queue full" in body["error"]["message"].lower()
+        # Depth numbers surface to the client
         assert "32/32" in body["error"]["message"]
 
     def test_non_api_route_uses_plain_detail(self):
-        with TestClient(_build_error_app()) as client:
-            response = client.get("/health/raise")
-
-        body = response.json()
+        with TestClient(_build_test_app()) as client:
+            resp = client.get("/health/raise")
+        body = resp.json()
         assert "detail" in body
         assert "queue full" in body["detail"].lower()
+
+    def test_late_rejection_keeps_the_503_body(self, monkeypatch):
+        monkeypatch.setattr("omlx.server._JSON_KEEPALIVE_GRACE_S", 0.01)
+        with TestClient(_build_test_app()) as client:
+            fast = client.get("/v1/raise")
+            late = client.get("/v1/raise-late")
+        assert late.status_code == 200
+        assert late.json() == fast.json()
 
     def test_scheduler_rejection_crosses_openai_api_boundary(self, monkeypatch):
         import omlx.server as server
@@ -144,8 +171,6 @@ class TestQueueFullHandler:
         assert response.status_code == 503
         assert response.headers.get("Retry-After") == "1"
         assert response.json()["error"]["type"] == "server_error"
-
-
 def test_stream_background_releases_unconsumed_admission():
     import omlx.server as server
 

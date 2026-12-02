@@ -13,6 +13,7 @@ Usage:
 """
 
 import argparse
+import hashlib
 import os
 import re
 import shutil
@@ -409,9 +410,9 @@ def _write_engine_commits(omlx_pkg_dir: Path):
 
     repo_urls = {
         "mlx-lm": "https://github.com/ml-explore/mlx-lm",
-        "mlx-vlm": "https://github.com/Blaizzy/mlx-vlm",
+        "mlx-vlm": "https://github.com/Neywa-Labs/mlx-vlm",
         "mlx-embeddings": "https://github.com/Blaizzy/mlx-embeddings",
-        "mlx-audio": "https://github.com/Blaizzy/mlx-audio",
+        "mlx-audio": "https://github.com/Neywa-Labs/mlx-audio",
     }
 
     commits = {}
@@ -628,8 +629,8 @@ def _venvstacks_driver() -> list[str]:
         return ["venvstacks"]
     print(
         "  ✗ No venvstacks driver found. Install with one of:\n"
-        "      pip install -e \".[dev]\"     (pip-managed venv)\n"
-        "      uv sync --dev                (uv-managed venv)\n"
+        "      pip install -e . --group dev (pip-managed venv, pip 25.1+)\n"
+        "      uv sync                      (uv-managed venv)\n"
         "      pipx install venvstacks       (host-global tool)",
         file=sys.stderr,
     )
@@ -703,8 +704,7 @@ def build_venvstacks():
         resolved_toml.unlink()
 
     # Install mlx-audio separately: build wheel from git, install --no-deps.
-    # mlx-audio pins mlx-lm==0.31.1 which conflicts with our git-pinned mlx-lm,
-    # so it can't go through venvstacks' uv resolver.
+    # Its runtime dependencies are resolved in the shared bundle layer.
     _install_mlx_audio(EXPORT_DIR)
 
     # Install paroquant --no-deps. The official [mlx] extra requires
@@ -731,7 +731,7 @@ def build_venvstacks():
 
 
 # mlx-audio git commit — aligned with pyproject.toml [audio] extra
-_MLX_AUDIO_GIT = "git+https://github.com/Blaizzy/mlx-audio@51753266e0a4f766fd5e6fbc46652224efc23981"
+_MLX_AUDIO_GIT = "git+https://github.com/Neywa-Labs/mlx-audio@1157775c1999654b1ebde41ed03d88108e23f88b"
 
 
 def _install_mlx_audio(export_dir: Path):
@@ -771,10 +771,6 @@ def _install_mlx_audio(export_dir: Path):
     print("  ✓ mlx-audio installed")
 
 
-# paroquant version — keep in sync with pyproject.toml [paroquant] extra
-_PAROQUANT_VERSION = "0.1.14"
-
-
 def _install_paroquant(export_dir: Path):
     """Build paroquant wheel from PyPI and install --no-deps into framework."""
     print("\n  Building paroquant wheel...")
@@ -786,7 +782,7 @@ def _install_paroquant(export_dir: Path):
     run_cmd([
         sys.executable, "-m", "pip", "wheel",
         "--no-deps", "--wheel-dir", str(paro_wheels),
-        f"paroquant=={_PAROQUANT_VERSION}",
+        *_read_pyproject_requirements()["paroquant"],
     ])
 
     fw_site = (
@@ -822,7 +818,7 @@ try:
     _XGRAMMAR_VERSION = _TARGET_XGRAMMAR_VERSIONS[0]
     _TVM_FFI_VERSION = _TARGET_TVM_FFI_VERSIONS[0]
 except Exception:  # pragma: no cover — build runs may not have omlx on path yet
-    _XGRAMMAR_VERSION = "0.2.3"
+    _XGRAMMAR_VERSION = "0.2.9"
     _TVM_FFI_VERSION = "0.1.11"
 
 
@@ -923,6 +919,7 @@ _SPACY_MODEL_URL = (
     f"{_SPACY_MODEL}-{_SPACY_MODEL_VERSION}/"
     f"{_SPACY_MODEL}-{_SPACY_MODEL_VERSION}-py3-none-any.whl"
 )
+_SPACY_MODEL_SHA256 = "1932429db727d4bff3deed6b34cfc05df17794f4a52eeb26cf8928f7c1a0fb85"
 
 
 def _install_spacy_model(export_dir: Path):
@@ -951,6 +948,11 @@ def _install_spacy_model(export_dir: Path):
 
     try:
         urllib.request.urlretrieve(_SPACY_MODEL_URL, whl_path)
+        digest = hashlib.sha256(whl_path.read_bytes()).hexdigest()
+        if digest != _SPACY_MODEL_SHA256:
+            raise RuntimeError(
+                f"{whl_path.name}: sha256 {digest}, expected {_SPACY_MODEL_SHA256}"
+            )
         with zipfile.ZipFile(whl_path) as zf:
             zf.extractall(fw_site)
         print(f"  ✓ {_SPACY_MODEL} installed")
@@ -959,13 +961,13 @@ def _install_spacy_model(export_dir: Path):
 
 
 # Packages to strip from the app bundle. These are transitive dependencies
-# pulled in by modelscope (datasets→pyarrow/pandas) and mlx-vlm (opencv)
-# but are NOT needed for inference at runtime. torch/sympy kept as safety
-# net in case any future dependency pulls them in transitively.
+# pulled in by modelscope (datasets→pyarrow/pandas) but are NOT needed for
+# inference at runtime. torch/sympy kept as safety net in case any future
+# dependency pulls them in transitively. OpenCV (from mlx-vlm) stays because
+# video input decodes frames with cv2.
 _STRIP_PACKAGES = [
     "torch",
     "sympy",           # torch dep (safety net)
-    "cv2",             # opencv-python, mlx-vlm only uses it for image loading (Pillow suffices)
     "pyarrow",         # datasets dep
     "pandas",          # datasets dep
     "datasets",        # modelscope dep, not used at inference
@@ -974,7 +976,13 @@ _STRIP_PACKAGES = [
 
 # Prefixes for dist-info directories to remove alongside the packages above.
 _STRIP_DIST_PREFIXES = [
-    "torch-", "sympy-", "opencv_python-", "pyarrow-", "pandas-", "datasets-",
+    "torch-", "sympy-", "pyarrow-", "pandas-", "datasets-",
+]
+
+_JIEBA_DIRS_UNUSED_BY_MISAKI = [
+    "jieba/analyse",
+    "jieba/lac_small",
+    "jieba/posseg",
 ]
 
 
@@ -1008,10 +1016,17 @@ def _strip_unused_packages(export_dir: Path):
             saved += size
             print(f"    Removed {name} ({size / 1024 / 1024:.0f} MB)")
 
+    for rel in _JIEBA_DIRS_UNUSED_BY_MISAKI:
+        item = fw_site / rel
+        size = sum(f.stat().st_size for f in item.rglob("*") if f.is_file())
+        shutil.rmtree(item)
+        saved += size
+        print(f"    Removed {rel} ({size / 1024 / 1024:.0f} MB)")
+
     print(f"  ✓ Stripped {saved / 1024 / 1024:.0f} MB total")
 
     # venvstacks records native libraries in share/venv/dynlib as symlinks.
-    # Removing packages such as OpenCV and PyArrow leaves those links dangling,
+    # Removing packages such as PyArrow leaves those links dangling,
     # which makes codesign --verify reject the otherwise valid application
     # bundle. Prune only links whose targets disappeared during stripping.
     framework_dir = export_dir / "framework-mlx-base"

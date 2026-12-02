@@ -4,11 +4,8 @@
 import importlib
 import inspect
 import json
-import os
-import subprocess
 import sys
-import textwrap
-from pathlib import Path
+from functools import partial
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
@@ -162,6 +159,32 @@ class TestUtilsPatch:
             is True
         )
 
+    @pytest.mark.parametrize("location", ["quantization", "quantization_config", "text_quantization", "text_quantization_config"])
+    @pytest.mark.parametrize("bits", [2, 3, 3.5])
+    def test_nested_sub4_override_disables_native_attention(self, location, bits):
+        from omlx.patches.deepseek_v4.utils_patch import (
+            _native_ratio128_attention_enabled,
+        )
+
+        quantization = {"bits": 4, "overrides": [{"layers.0.mlp": {"bits": bits}}]}
+        config = {"model_type": "deepseek_v4"}
+        if location.startswith("text_"):
+            config["text_config"] = {location[5:]: quantization}
+        else:
+            config[location] = quantization
+        assert _native_ratio128_attention_enabled(config) is False
+
+    @pytest.mark.parametrize("bits", [4, 8, True, False, None, "3"])
+    def test_nested_non_sub4_values_keep_existing_dispatch(self, bits):
+        from omlx.patches.deepseek_v4.utils_patch import (
+            _native_ratio128_attention_enabled,
+        )
+
+        config = {"model_type": "deepseek_v4", "quantization": {"layers": {"bits": bits}}}
+        assert _native_ratio128_attention_enabled(config) is True
+        config = {"model_type": "qwen3", "quantization": {"bits": 2}}
+        assert _native_ratio128_attention_enabled(config) is True
+
     @pytest.mark.parametrize(
         ("bits", "expected_enabled"),
         ((4, True), (2, False)),
@@ -201,18 +224,52 @@ class TestUtilsPatch:
         assert model.args.use_native_ratio128_attention is expected_enabled
         assert loaded_config["use_native_ratio128_attention"] is expected_enabled
 
+    @pytest.mark.parametrize(
+        ("model_type", "delegated"),
+        (("llama", True), ("deepseek_v4", False)),
+    )
+    def test_only_deepseek_v4_uses_replacement_body(
+        self, tmp_path, monkeypatch, model_type, delegated
+    ):
+        import mlx.nn as nn
+        import mlx_lm.utils as utils_mod
 
-class TestGeneratePatch:
-    """mlx_lm.generate._make_cache replaced."""
+        from omlx.patches.deepseek_v4 import utils_patch
 
-    def test_make_cache_replaced(self, applied_patch):
-        gen_mod = importlib.import_module("mlx_lm.generate")
+        calls = []
 
-        assert hasattr(gen_mod, "_make_cache")
-        # Source must include PoolingCache → BatchPoolingCache branch.
-        # We can't easily compare functions, so just verify the new
-        # behavior: passing a model with a PoolingCache in make_cache
-        # produces a BatchPoolingCache.
+        def original(model_path, **kwargs):
+            calls.append(model_path)
+            return "original", {}
+
+        monkeypatch.setattr(utils_mod, "load_model", original)
+        patched = utils_patch._build_patched_load_model()
+        (tmp_path / "config.json").write_text(json.dumps({"model_type": model_type}))
+
+        class CapturingModel(nn.Module):
+            def __init__(self, args):
+                super().__init__()
+
+        result = patched(
+            tmp_path,
+            strict=False,
+            lazy=True,
+            get_model_classes=lambda config: (
+                CapturingModel,
+                SimpleNamespace(from_dict=lambda c: None),
+            ),
+        )
+
+        assert (calls == [tmp_path]) is delegated
+        assert (result[0] == "original") is delegated
+
+
+class TestBatchCacheConversion:
+    """Model-owned caches retain batch conversion with upstream cache creation."""
+
+    def test_pooling_cache_conversion(self, applied_patch):
+        from omlx.scheduler import _patched_merge_caches
+
         from mlx_lm.models.cache import BatchPoolingCache, PoolingCache
 
         class FakeModel:
@@ -222,61 +279,32 @@ class TestGeneratePatch:
             def make_cache(self):
                 return [PoolingCache(ratio=4)]
 
-        result = gen_mod._make_cache(FakeModel(), [0], None)
+        result = _patched_merge_caches([FakeModel().make_cache()])
         assert len(result) == 1
         assert isinstance(result[0], BatchPoolingCache)
 
-    @pytest.mark.parametrize("patch_order", ("scheduler-first", "deepseek-first"))
-    def test_deepseek_patch_preserves_mixed_model_owned_conversion(
-        self, patch_order
-    ):
-        if patch_order == "scheduler-first":
-            patch_setup = (
-                "import omlx.scheduler\n            apply_deepseek_v4_patch()"
-            )
-        else:
-            patch_setup = (
-                "apply_deepseek_v4_patch()\n            import omlx.scheduler"
-            )
-        script = textwrap.dedent(
-            f"""
-            import importlib
-
-            from omlx.patches.deepseek_v4 import apply_deepseek_v4_patch
-            from omlx.patches.mlx_vlm_qwen4_exp_compat import (
-                apply_mlx_vlm_qwen4_exp_compat_patch,
-            )
-
-            {patch_setup}
-            apply_mlx_vlm_qwen4_exp_compat_patch()
-
-            from mlx_lm.models.cache import BatchPoolingCache, CacheList, PoolingCache
-            from mlx_vlm.models.qwen4_exp.language import BatchQSAKVCache, QSAKVCache
-
-            class Model:
-                layers = (object(),)
-
-                def make_cache(self):
-                    return [CacheList(PoolingCache(4), QSAKVCache())]
-
-            generate = importlib.import_module("mlx_lm.generate")
-            caches = generate._make_cache(Model(), [0], None)
-            assert isinstance(caches[0].caches[0], BatchPoolingCache)
-            assert isinstance(caches[0].caches[1], BatchQSAKVCache)
-            """
-        )
-        env = dict(os.environ)
-        env["PYTHONDONTWRITEBYTECODE"] = "1"
-        result = subprocess.run(
-            [sys.executable, "-B", "-c", script],
-            cwd=Path(__file__).resolve().parents[1],
-            env=env,
-            capture_output=True,
-            text=True,
-            check=False,
+    def test_deepseek_patch_preserves_mixed_model_owned_conversion(self, applied_patch):
+        # The scheduler installs its _merge_caches on import.
+        import omlx.scheduler  # noqa: F401
+        from omlx.patches.mlx_vlm_qwen4_exp_compat import (
+            apply_mlx_vlm_qwen4_exp_compat_patch,
         )
 
-        assert result.returncode == 0, result.stderr
+        apply_mlx_vlm_qwen4_exp_compat_patch()
+
+        from mlx_lm.models.cache import BatchPoolingCache, CacheList, PoolingCache
+        from mlx_vlm.models.qwen4_exp.language import BatchQSAKVCache, QSAKVCache
+
+        class Model:
+            layers = (object(),)
+
+            def make_cache(self):
+                return [CacheList(PoolingCache(4), QSAKVCache())]
+
+        generate = importlib.import_module("mlx_lm.generate")
+        caches = generate._merge_caches([Model().make_cache()])
+        assert isinstance(caches[0].caches[0], BatchPoolingCache)
+        assert isinstance(caches[0].caches[1], BatchQSAKVCache)
 
 
 class TestTokenizerPatch:
@@ -988,6 +1016,50 @@ class TestChatTemplateV4:
         assert render_through_next_turn.startswith(prev_full_text)
 
 
+class TestVlmTokenizerProtocol:
+    def test_processor_and_tokenizer_share_the_text_encoder(self, applied_patch):
+        import copy
+
+        from mlx_vlm.models.deepseek_v4.processing_deepseek_v4 import (
+            DEFAULT_CHAT_TEMPLATE,
+            DeepseekV4Processor,
+        )
+
+        from omlx.patches.deepseek_v4.tokenizer_patch import (
+            install_vlm_tokenizer_protocol,
+        )
+
+        tokenizer = SimpleNamespace(
+            chat_template=DEFAULT_CHAT_TEMPLATE, encode=lambda text, **kw: [len(text)]
+        )
+        processor = DeepseekV4Processor.__new__(DeepseekV4Processor)
+        processor.tokenizer = tokenizer
+        assert processor.tool_parser_type == "deepseek_v4"
+        install_vlm_tokenizer_protocol(tokenizer)
+
+        render = partial(processor.apply_chat_template, tokenize=False)
+        image = [{"type": "image"}, {"type": "text", "text": "what?"}]
+        user = [{"role": "user", "content": image}]
+        assert render(user, add_generation_prompt=True).endswith(
+            "<｜deepseek_image｜>what?<｜Assistant｜></think>"
+        )
+        assert render(
+            user, add_generation_prompt=True, enable_thinking=True
+        ).endswith("<｜Assistant｜><think>")
+        partial_turn = [*user, {"role": "assistant", "content": "Sure"}]
+        assert render(partial_turn, continue_final_message=True).endswith("Sure")
+
+        tools = [{"type": "function", "function": {"name": "f", "parameters": {}}}]
+        copied = copy.deepcopy(tokenizer)
+        assert copied.apply_chat_template.args == (copied,)
+        text = [{"role": "user", "content": "hi"}]
+        prompt = copied.apply_chat_template(text, tokenize=False, tools=tools)
+        assert "<｜DSML｜tool_calls>" in prompt
+        assert prompt == render(text, tools=tools)
+        assert copied.has_tool_calling
+        assert copied.tool_call_start == "<｜DSML｜tool_calls>"
+
+
 class TestChatTemplateModuleRegistration:
     """sys.modules registration so mlx-lm's importlib path picks up our types."""
 
@@ -1214,10 +1286,14 @@ class TestCacheMaterialization:
         leaf_c = Leaf(mx.array([3], dtype=mx.int32))
         calls = []
 
-        def fake_eval(*arrays):
+        def fake_async_eval(*arrays):
             calls.append(arrays)
 
-        monkeypatch.setattr(dsv4.mx, "eval", fake_eval)
+        def blocking_eval(*arrays):
+            raise AssertionError("cache materialization must not block")
+
+        monkeypatch.setattr(dsv4.mx, "async_eval", fake_async_eval)
+        monkeypatch.setattr(dsv4.mx, "eval", blocking_eval)
 
         dsv4._materialize_cache_arrays([CacheList(leaf_a, leaf_b), leaf_c, None])
 
@@ -1292,6 +1368,65 @@ class TestDeepseekV4SwitchGLU:
         assert y.dtype == mx.bfloat16
         assert projection_input_dtypes == [mx.float16, mx.float16, mx.float16]
 
+    @pytest.mark.parametrize("tokens", [7, 16])
+    def test_affine_gate_up_with_mxfp4_down_runs_in_float16(
+        self, applied_patch, monkeypatch, tokens
+    ):
+        # oQ3.5e of an MXFP4 source keeps the source down projection next to
+        # affine gate/up projections, whose metadata sanitize stores as float16.
+        mx = pytest.importorskip("mlx.core")
+        from omlx.patches.deepseek_v4 import switch_layers
+
+        mx.random.seed(17)
+        layer = switch_layers.SwitchGLU(
+            input_dims=64,
+            hidden_dims=64,
+            num_experts=4,
+            bias=False,
+        )
+        for name in ("up_proj", "gate_proj"):
+            projection = getattr(layer, name).to_quantized(
+                group_size=64,
+                bits=3,
+                mode="affine",
+            )
+            projection.scales = projection.scales.astype(mx.float16)
+            projection.biases = projection.biases.astype(mx.float16)
+            setattr(layer, name, projection)
+        layer.down_proj = layer.down_proj.to_quantized(
+            group_size=32,
+            bits=4,
+            mode="mxfp4",
+        )
+
+        projection_input_dtypes = []
+        original_call = switch_layers.QuantizedSwitchLinear.__call__
+
+        def record_projection_input(projection, value, *args, **kwargs):
+            projection_input_dtypes.append(value.dtype)
+            return original_call(projection, value, *args, **kwargs)
+
+        monkeypatch.setattr(
+            switch_layers.QuantizedSwitchLinear,
+            "__call__",
+            record_projection_input,
+        )
+
+        x = mx.random.normal((1, tokens, 64), dtype=mx.bfloat16)
+        indices = mx.array(
+            [[[0, 1, 2, 3, 0, 1]] * tokens],
+            dtype=mx.int32,
+        )
+
+        # 16 tokens reach the sorted route, where the MXFP4 block kernel
+        # rejects float32 input.
+        y = layer(x, indices)
+        mx.eval(y)
+
+        assert y.shape == (1, tokens, 6, 64)
+        assert y.dtype == mx.bfloat16
+        assert projection_input_dtypes == [mx.float16, mx.float16, mx.float16]
+
     def test_shared_expert_uses_configured_swiglu_limit(self, applied_patch):
         dsv4 = sys.modules["mlx_lm.models.deepseek_v4"]
 
@@ -1329,17 +1464,17 @@ class TestDeepseekV4SwitchGLU:
         from omlx.patches.deepseek_v4 import switch_layers
 
         monkeypatch.setattr(
-            switch_layers.glm_fast,
+            switch_layers.quant_fast,
             "has_symbol",
-            lambda name: name == "glm_moe_weighted_sum",
+            lambda name: name == "moe_weighted_sum",
         )
 
         def fail_weighted_sum(*args, **kwargs):
             raise AssertionError("DeepSeek V4 must not use fused weighted sum")
 
         monkeypatch.setattr(
-            switch_layers.glm_fast,
-            "glm_moe_weighted_sum",
+            switch_layers.quant_fast,
+            "moe_weighted_sum",
             fail_weighted_sum,
             raising=False,
         )
@@ -1410,7 +1545,7 @@ class TestDeepseekV4CompressedNativeAttention:
     ):
         import mlx.core as mx
 
-        from omlx.custom_kernels.glm_moe_dsa import fast
+        from omlx.custom_kernels.attention import fast
 
         dsv4 = sys.modules["mlx_lm.models.deepseek_v4"]
         layer = dsv4.CompressedAttention(self._attention_config(dsv4), 0)
@@ -1547,7 +1682,7 @@ class TestDeepseekV4CompressedNativeAttention:
     ):
         import mlx.core as mx
 
-        from omlx.custom_kernels.glm_moe_dsa import fast
+        from omlx.custom_kernels.attention import fast
 
         dsv4 = sys.modules["mlx_lm.models.deepseek_v4"]
         mx.random.seed(41)
@@ -1574,8 +1709,8 @@ class TestDeepseekV4CompressedNativeAttention:
         )
         pooled_mask = pooled_positions <= offset + query_rows
         scale = 512**-0.5
-        if not fast.has_symbol("deepseek_v4_sparse_attention"):
-            pytest.skip("deepseek_v4_sparse_attention native kernel is unavailable")
+        if not fast.has_symbol("compressed_sparse_attention"):
+            pytest.skip("compressed_sparse_attention native kernel is unavailable")
 
         previous = dsv4._DEEPSEEK_V4_SPARSE_ATTENTION_NATIVE_DISABLED
         try:
@@ -1832,6 +1967,38 @@ class TestDeepSeekV4SanitizeHcAliases:
         assert "model.layers.0.hc_attn.base" not in out
 
 
+@pytest.mark.parametrize("hc_mult, hidden", [(2, 8), (4, 6)])
+def test_hyper_connection_kernel_skips_unsupported_layouts(
+    applied_patch, hc_mult, hidden
+):
+    """The fused kernel serves four streams of four-wide rows; other layouts
+    must give the ops path's result."""
+    mx = pytest.importorskip("mlx.core")
+    if not mx.metal.is_available():
+        pytest.skip("requires Metal")
+
+    hc_mod = sys.modules["mlx_lm.models.hyper_connection"]
+    config = SimpleNamespace(
+        hc_mult=hc_mult,
+        hc_sinkhorn_iters=3,
+        hc_eps=1e-6,
+        rms_norm_eps=1e-6,
+        hidden_size=hidden,
+    )
+    hc = hc_mod.HyperConnection(config)
+    mx.random.seed(0)
+    hc.fn = mx.random.normal(hc.fn.shape) * 0.1
+    hc.base = mx.random.normal(hc.base.shape) * 0.1
+    x = (mx.random.normal((1, 3, hc_mult, hidden)) * 2).astype(mx.bfloat16)
+
+    hc.eval()
+    got = hc(x)
+    hc.train()
+    want = hc(x)
+    for g, w in zip(got, want):
+        assert mx.array_equal(g, w).item()
+
+
 class TestMtpSanitizeWoAReshape:
     """The MTP patch sanitize must reshape mtp.<i>.block.attn.wo_a from the
     2D nn.Linear layout to the 3D MultiLinear layout, like the backbone."""
@@ -2035,16 +2202,19 @@ class TestPoolingCacheTrimRollback:
         )
 
     def test_untrimmable_when_no_undo_after_prompt(self, applied_patch):
-        """Prompt-sized updates (L > 8) don't stash an undo log; a trim at
-        a pool boundary right after one must report not-trimmable instead
-        of corrupting state. (Updates up to L == 8 keep an undo so depth-k
-        MTP verify windows can roll back.)"""
+        """Prompt-sized updates (L > POOLING_UNDO_MAX_TOKENS) don't stash an
+        undo log; a trim at a pool boundary right after one must report
+        not-trimmable instead of corrupting state. (Updates up to the bound
+        keep an undo so depth-k MTP / DFlash verify windows can roll back.)"""
         from mlx_lm.models.cache import PoolingCache
 
+        from omlx.patches.deepseek_v4.cache_extras import POOLING_UNDO_MAX_TOKENS
+
         cache = PoolingCache(4)
+        width = POOLING_UNDO_MAX_TOKENS + 4  # one window past the bound
         self._push(
             cache,
-            self._tok([float(v) for v in range(1, 13)]),  # L = 12 > 8
+            self._tok([float(v) for v in range(1, width + 1)]),
             0,
         )
         assert cache.remainder == 0
@@ -2104,7 +2274,6 @@ class TestNaxMoEStockRouting:
         # Pin detection off so the block-kernel tests behave identically on
         # M5-family machines; each test overrides what it needs.
         monkeypatch.setattr(sl, "is_nax_available", lambda: False)
-        monkeypatch.setattr(sl, "_NAX_STOCK_MODE", "")
         yield
 
     def test_prefers_stock_for_prefill_route_counts_only(self, monkeypatch):
@@ -2120,20 +2289,6 @@ class TestNaxMoEStockRouting:
         from omlx.patches.deepseek_v4 import switch_layers as sl
 
         assert not sl._nax_prefers_stock(1 << 20)
-
-    def test_env_kill_switch_keeps_block_kernels(self, monkeypatch):
-        from omlx.patches.deepseek_v4 import switch_layers as sl
-
-        monkeypatch.setattr(sl, "is_nax_available", lambda: True)
-        monkeypatch.setattr(sl, "_NAX_STOCK_MODE", "0")
-        assert not sl._nax_prefers_stock(1 << 20)
-
-    def test_env_force_routes_everything(self, monkeypatch):
-        from omlx.patches.deepseek_v4 import switch_layers as sl
-
-        monkeypatch.setattr(sl, "is_nax_available", lambda: True)
-        monkeypatch.setattr(sl, "_NAX_STOCK_MODE", "1")
-        assert sl._nax_prefers_stock(1)
 
     def test_native_block_kind_short_circuits_on_nax_prefill(self, monkeypatch):
         import mlx.core as mx
@@ -2370,3 +2525,92 @@ class TestIndexerFallbackTiling:
         _, dm = self._reduce_and_ref()
         assert 64 * 512 * dm._INDEXER_POOL_TILE < 2**31
         assert dm._INDEXER_MAX_ELEMS < 2**31
+
+
+class TestAffineBlockRouteThreshold:
+    """Affine blocks require enough routes to amortize their setup cost."""
+
+    def _linear(self):
+        from omlx.patches.deepseek_v4 import switch_layers as sl
+
+        import mlx.core as mx
+
+        linear = sl.QuantizedSwitchLinear(
+            64, 64, num_experts=2, bias=False, group_size=64, bits=2
+        )
+        # affine metadata in the activation dtype, as a loaded oQ checkpoint has
+        linear.scales = linear.scales.astype(mx.bfloat16)
+        if linear.get("biases") is None:
+            linear.biases = mx.zeros_like(linear.scales)
+        linear.biases = linear.biases.astype(mx.bfloat16)
+        return linear
+
+    def test_affine_blocks_engage_only_from_the_route_threshold(self, monkeypatch):
+        import mlx.core as mx
+
+        from omlx.patches.deepseek_v4 import switch_layers as sl
+
+        monkeypatch.setattr(sl.quant_fast, "has_symbol", lambda name: True)
+        linear = self._linear()
+        below = mx.zeros((sl._AFFINE_NATIVE_MIN_ROUTES - 1, 1, 64), dtype=mx.bfloat16)
+        at = mx.zeros((sl._AFFINE_NATIVE_MIN_ROUTES, 1, 64), dtype=mx.bfloat16)
+        assert linear._can_use_affine_blocks(below, sorted_indices=True) is False
+        assert linear._can_use_affine_blocks(at, sorted_indices=True) is True
+        # unsorted routes never take the block path, whatever the count
+        assert linear._can_use_affine_blocks(at, sorted_indices=False) is False
+
+
+@pytest.mark.parametrize("family", ["glu", "mlp"])
+@pytest.mark.parametrize(
+    "mode,bits,group,sort_at_32",
+    [
+        ("affine", 2, 64, True),
+        ("affine", 4, 64, False),
+        ("mxfp4", 4, 32, False),
+        (None, None, None, False),
+    ],
+)
+@pytest.mark.parametrize("tokens", [4, 8])
+def test_switch_sorting_preserves_other_formats(
+    monkeypatch, family, mode, bits, group, sort_at_32, tokens
+):
+    import mlx.core as mx
+
+    from omlx.patches.deepseek_v4 import switch_layers as sl
+
+    mx.random.seed(3409)
+    if family == "glu":
+        model = sl.SwitchGLU(128, 64, 8)
+        names = ("gate_proj", "up_proj", "down_proj")
+    else:
+        model = sl.SwitchMLP(128, 64, 8)
+        names = ("fc1", "fc2")
+    if mode is not None:
+        for name in names:
+            layer = getattr(model, name).to_quantized(
+                group_size=group, bits=bits, mode=mode
+            )
+            if mode == "affine":
+                layer.scales = layer.scales.astype(mx.float16)
+                layer.biases = layer.biases.astype(mx.float16)
+            setattr(model, name, layer)
+
+    hidden = (mx.random.normal((1, tokens, 128)) * 0.1).astype(mx.float16)
+    indices = mx.random.randint(0, 8, (1, tokens, 8)).astype(mx.uint32)
+    calls = []
+    original_sort = sl.sort_routes
+
+    def tracked_sort(x, indices):
+        calls.append(indices.size)
+        return original_sort(x, indices)
+
+    monkeypatch.setattr(sl, "sort_routes", tracked_sort)
+    actual = model(hidden, indices)
+    mx.eval(actual)
+    should_sort = tokens == 8 or sort_at_32
+    assert calls == ([tokens * 8] if should_sort else [])
+
+    monkeypatch.setattr(sl, "_sort_threshold", lambda *args: 10**9)
+    expected = model(hidden, indices)
+    mx.eval(expected)
+    assert mx.allclose(actual, expected, rtol=1e-2, atol=1e-3).item()

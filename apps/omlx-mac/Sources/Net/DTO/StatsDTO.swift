@@ -18,9 +18,7 @@ struct StatsDTO: Codable, Equatable, Sendable {
 
     let host: String?
     let port: Int?
-    /// Server-configured API key, surfaced for the Integrations setup-command
-    /// builders. Empty string when the server has no key configured.
-    let apiKey: String?
+    let apiKeySet: Bool?
     /// Absolute CLI invocation prefix used for `omlx launch <tool>` strings.
     /// `nil` on older servers; callers fall back to the bare `"omlx"` token
     /// (matches the dashboard JS `_launchCmd`).
@@ -56,6 +54,7 @@ struct StatsDTO: Codable, Equatable, Sendable {
     struct RuntimeCacheDTO: Codable, Equatable, Sendable {
         let basePath: String?
         let ssdCacheDir: String?
+        let ssdCacheUnavailable: Bool?
         let totalNumFiles: Int
         let totalSizeBytes: Int64
         let effectiveBlockSizes: [Int]?
@@ -80,4 +79,32 @@ struct ClearSsdCacheResponse: Codable, Sendable {
 struct ClearHotCacheResponse: Codable, Sendable {
     let status: String?
     let totalCleared: Int?
+}
+
+/// Hourly operational aggregates; contains no conversation or client data.
+struct UsageHistoryDTO: Decodable {
+    /// `false` when recording is switched off in Settings; absent on older servers.
+    let enabled: Bool?
+    let available: Bool
+    let droppedRequests: Int
+    let totals: UsageTotalsDTO
+    let models: [UsageTotalsDTO]
+    let heatmap: [UsageDayDTO]
+
+    struct UsageTotalsDTO: Decodable {
+        let modelId: String?
+        let requests: Int
+        let totalTokens: Int
+        let promptTokens: Int
+        let completionTokens: Int
+        let cachedTokens: Int
+        let generationTps: Double?
+        let cacheEfficiency: Double
+    }
+
+    struct UsageDayDTO: Decodable, Identifiable {
+        let date: String
+        let tokens: [Int]
+        var id: String { date }
+    }
 }

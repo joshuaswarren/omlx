@@ -1,12 +1,14 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import json
+import tempfile
 from dataclasses import replace
 from types import SimpleNamespace
 
 import httpx
 import pytest
 
+from omlx.api.thinking import ThinkingParser, extract_thinking
 from omlx.cluster.deployment import ClusterDeployment, ClusterHost
 from omlx.cluster.performance import execution_profile
 from omlx.cluster.planner import PipelineAssignment
@@ -16,6 +18,7 @@ from omlx.engine.distributed import (
     DistributedBatchedEngine,
     DistributedInferenceError,
 )
+from omlx.exceptions import InvalidRequestError
 
 
 def _deployment() -> ClusterDeployment:
@@ -41,15 +44,108 @@ class _Tokenizer:
         return list(text.encode())
 
 
-def _ready_engine(handler) -> DistributedBatchedEngine:
-    engine = DistributedBatchedEngine(_deployment())
+def _ready_engine(handler, **engine_kwargs) -> DistributedBatchedEngine:
+    engine = DistributedBatchedEngine(_deployment(), **engine_kwargs)
     engine._loaded = True
     engine._tokenizer = _Tokenizer()
     engine._client = httpx.AsyncClient(
         base_url="http://127.0.0.1:1",
         transport=httpx.MockTransport(handler),
     )
+    engine._supervisor.port = 8001
     return engine
+
+
+@pytest.mark.asyncio
+async def test_acknowledged_cancel_all_does_not_widen_later_targeted_cancel(tmp_path):
+    engine = _ready_engine(lambda request: httpx.Response(200, json={}))
+    engine._supervisor.state_dir = str(tmp_path)
+    cancel_path = tmp_path / "engine-test-cancel.json"
+    ack_path = tmp_path / "engine-test-cancel-ack.json"
+    old_epoch = 9_999_999_999_999
+    cancel_path.write_text(
+        json.dumps(
+            {
+                "schema_version": 1,
+                "deployment_id": "engine-test",
+                "plan_hash": "d" * 64,
+                "epoch": old_epoch,
+                "scope": "all",
+            }
+        ),
+        encoding="utf-8",
+    )
+    ack_path.write_text(
+        json.dumps(
+            {
+                "schema_version": 1,
+                "deployment_id": "engine-test",
+                "plan_hash": "d" * 64,
+                "epoch": old_epoch,
+                "cancelled": 1,
+            }
+        ),
+        encoding="utf-8",
+    )
+    request_id = await engine._enter_request("transport-new-client")
+    try:
+        assert await engine.abort_request(request_id, reason="socket closed") is True
+        payload = json.loads(cancel_path.read_text(encoding="utf-8"))
+        assert payload["scope"] == "requests"
+        assert payload["request_ids"] == [request_id]
+    finally:
+        await engine._leave_request(request_id)
+        await engine._client.aclose()
+
+
+@pytest.mark.asyncio
+async def test_distributed_ssd_clear_reaches_every_rank(monkeypatch):
+    requests = []
+
+    def handler(request):
+        requests.append(request)
+        return httpx.Response(
+            200,
+            json={"status": "ok", "rank": 0, "ssd_deleted": 3, "hot_cleared": 0},
+        )
+
+    remote_calls = []
+
+    def remote(ssh_target, command, timeout, runner):
+        remote_calls.append((ssh_target, command, timeout))
+        return SimpleNamespace(
+            returncode=0,
+            stdout=json.dumps(
+                {"status": "ok", "rank": 1, "ssd_deleted": 5, "hot_cleared": 0}
+            ),
+            stderr="",
+        )
+
+    monkeypatch.setattr(distributed, "_run_cluster_ssh", remote)
+    engine = _ready_engine(handler)
+    try:
+        result = await engine.clear_prompt_caches(ssd=True)
+    finally:
+        await engine._client.aclose()
+
+    assert result["ssd_deleted"] == 8
+    assert len(result["ranks"]) == 2
+    assert requests[0].url.path == "/omlx/internal/cache/ssd/clear"
+    assert requests[0].headers["X-oMLX-Plan-Hash"] == "d" * 64
+    assert remote_calls[0][0] == "peer.local"
+    assert "engine-test-cache-clear.json" in remote_calls[0][1]
+    assert '"ssd":true' in remote_calls[0][1]
+
+
+@pytest.mark.asyncio
+async def test_distributed_cache_clear_refuses_active_requests():
+    engine = _ready_engine(lambda _request: httpx.Response(200, json={}))
+    engine._active_requests = 1
+    try:
+        with pytest.raises(DistributedInferenceError, match="requests are active"):
+            await engine.clear_prompt_caches(ssd=True)
+    finally:
+        await engine._client.aclose()
 
 
 def test_backend_chat_messages_serialize_native_tool_history_once():
@@ -145,6 +241,9 @@ def _stalled_engine():
         raise httpx.ReadTimeout("collective stalled", request=request)
 
     engine = _ready_engine(handler)
+    # Read timeouts now drop a rank-side cancel file; keep it out of the
+    # real runtime state dir.
+    engine._supervisor.state_dir = tempfile.mkdtemp(prefix="omlx-test-runtime-")
     status_calls = []
 
     def status():
@@ -327,6 +426,70 @@ def test_model_thinking_budget_is_supported_by_distributed_engine():
     )
 
     engine._validate_model_settings()
+
+
+def test_qwen35_ane_prefill_rejected_by_distributed_engine():
+    # ANE-prefill settings are never forwarded to cluster workers, so without
+    # this gate the flag silently no-ops instead of erroring — a user could
+    # believe ANE is active on a cluster deployment and get nothing.
+    engine = DistributedBatchedEngine(
+        _deployment(),
+        model_settings=SimpleNamespace(qwen35_ane_prefill_enabled=True),
+    )
+
+    with pytest.raises(ValueError, match="qwen35_ane_prefill_enabled"):
+        engine._validate_model_settings()
+
+
+def test_model_lightning_mtp_runs_only_when_the_plan_holds_the_head():
+    planned = replace(
+        _deployment(), execution=replace(execution_profile("balanced"), mtp=True)
+    )
+    settings = SimpleNamespace(
+        mtp_enabled=True, mtp_fixed_depth=None, mtp_adaptive_max_depth=4
+    )
+
+    engine = DistributedBatchedEngine(planned, model_settings=settings)
+    engine._validate_model_settings()
+    execution = engine._supervisor.deployment.execution
+    assert (execution.mtp, execution.mtp_depth, execution.mtp_fixed_depth) == (
+        True,
+        4,
+        False,
+    )
+    # Turned off in the model settings, the planned head stays unused.
+    off = DistributedBatchedEngine(
+        planned, model_settings=SimpleNamespace(mtp_enabled=False)
+    )
+    assert not off._supervisor.deployment.execution.mtp
+    # A plan without room for the head cannot run it.
+    unplanned = DistributedBatchedEngine(_deployment(), model_settings=settings)
+    assert not unplanned._supervisor.deployment.execution.mtp
+
+
+def test_model_prefill_settings_reach_v41_tensor_parallel_ranks():
+    def execution(deployment, model_type, settings=None):
+        engine = DistributedBatchedEngine(
+            deployment, model_settings=settings, config_model_type=model_type
+        )
+        found = engine._supervisor.deployment.execution
+        return found.ced_prefill, found.a8_prefill
+
+    tensor = replace(_deployment(), tensor_parallel_size=2)
+    # Unset, CED is on and A8 off, as on a single Mac.
+    assert execution(tensor, "deepseek_v41") == (True, False)
+    saved = SimpleNamespace(a8_prefill_enabled=True)
+    assert execution(tensor, "deepseek_v41", saved) == (True, True)
+    # Model settings leave the A8 threshold unchecked while A8 is off.
+    off = SimpleNamespace(
+        deepseek_v41_ced_prefill_enabled=False,
+        a8_prefill_enabled=False,
+        a8_prefill_min_tokens=0,
+    )
+    assert execution(tensor, "deepseek_v41", off) == (False, False)
+    # Other models and pipeline stages do not read them.
+    assert execution(tensor, "qwen3_5_moe") == (False, False)
+    assert execution(_deployment(), "deepseek_v41") == (False, False)
 
 
 @pytest.mark.asyncio
@@ -872,9 +1035,7 @@ def test_reasoning_effort_retry_payloads_ignores_when_not_requested():
 
     payload = {"chat_template_kwargs": {}}
     assert (
-        _reasoning_effort_retry_payloads(
-            payload, "Unexpected reasoning effort high."
-        )
+        _reasoning_effort_retry_payloads(payload, "Unexpected reasoning effort high.")
         == []
     )
 
@@ -900,7 +1061,10 @@ async def test_distributed_chat_retries_unsupported_reasoning_effort():
             200,
             json={
                 "choices": [
-                    {"message": {"role": "assistant", "content": "ok"}, "finish_reason": "stop"}
+                    {
+                        "message": {"role": "assistant", "content": "ok"},
+                        "finish_reason": "stop",
+                    }
                 ],
                 "usage": {"prompt_tokens": 1, "completion_tokens": 1},
             },
@@ -1086,6 +1250,26 @@ def _healthy_supervisor_status():
     return SimpleNamespace(returncode=None, failure_reason=None)
 
 
+def test_runtime_failure_reconciles_supervisor_terminal_state(monkeypatch):
+    """Pool status/release must see a rank death even after a 200 response."""
+
+    engine = _ready_engine(lambda request: httpx.Response(200))
+    monkeypatch.setattr(
+        engine._supervisor,
+        "status",
+        lambda: SimpleNamespace(
+            returncode=0,
+            failure_reason=(
+                "rank 0 exited with code 75 after JACCL all_reduce made no progress"
+            ),
+            phase="failed",
+        ),
+    )
+
+    assert engine.runtime_failed_reason is not None
+    assert "rank 0 exited with code 75" in engine.runtime_failed_reason
+
+
 @pytest.mark.asyncio
 async def test_preflight_rejects_an_unhealthy_rank_before_streaming(monkeypatch):
     # The 200 commits before a streaming body runs, so preflight is the last
@@ -1169,3 +1353,180 @@ async def test_preflight_fails_open_when_the_probe_itself_breaks(monkeypatch):
         await engine.preflight_chat([{"role": "user", "content": "hi"}])
     finally:
         await engine._client.aclose()
+
+
+@pytest.mark.asyncio
+async def test_preflight_refuses_media_for_a_vision_checkpoint(monkeypatch):
+    engine = _ready_engine(lambda request: httpx.Response(200), vision_checkpoint=True)
+    monkeypatch.setattr(engine._supervisor, "status", _healthy_supervisor_status)
+    monkeypatch.setattr(
+        distributed,
+        "check_peers",
+        lambda hosts, **kwargs: (SimpleNamespace(healthy=True),),
+    )
+    image = {"type": "image_url", "image_url": {"url": "data:image/png;base64,AA"}}
+    try:
+        # The parts must reach the engine, or the API layer drops them silently.
+        assert engine.accepts_image_input is True
+        with pytest.raises(InvalidRequestError, match="text model only"):
+            await engine.preflight_chat(
+                [{"role": "user", "content": [{"type": "text", "text": "hi"}, image]}]
+            )
+        await engine.preflight_chat([{"role": "user", "content": "hi"}])
+    finally:
+        await engine._client.aclose()
+
+
+def test_failed_runtime_quiescence_evidence(tmp_path, monkeypatch):
+    """A failed runtime or dead rank process must report 0 active requests."""
+    engine = _ready_engine(lambda request: httpx.Response(200))
+    engine._supervisor.state_dir = str(tmp_path)
+    marker_path = tmp_path / "engine-test-rank-0.json"
+    marker_path.write_text(
+        json.dumps(
+            {
+                "pid": 99999999,
+                "metrics": {"active_requests": 3},
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    # Marker exists with active_requests=3, but pid is dead
+    monkeypatch.setattr(distributed, "marker_owner_is_live", lambda m: False)
+    assert engine.rank_side_active_requests() == 0
+
+    # If pid is live, it reports active_requests
+    monkeypatch.setattr(distributed, "marker_owner_is_live", lambda m: True)
+    assert engine.rank_side_active_requests() == 3
+
+    # If marker has an error, it reports 0
+    marker_path.write_text(
+        json.dumps(
+            {
+                "pid": 1234,
+                "error": "Metal GPU watchdog timeout",
+                "metrics": {"active_requests": 3},
+            }
+        ),
+        encoding="utf-8",
+    )
+    assert engine.rank_side_active_requests() == 0
+
+    # If runtime_failed_reason is set on engine, rank_side_active_requests is 0
+    # and has_active_requests is False even if local counter or marker is positive
+    marker_path.write_text(
+        json.dumps(
+            {
+                "pid": 1234,
+                "metrics": {"active_requests": 3},
+            }
+        ),
+        encoding="utf-8",
+    )
+    engine._active_requests = 2
+    assert engine.has_active_requests() is True
+    assert engine.rank_side_active_requests() == 3
+
+    engine._mark_runtime_failed("worker terminated unexpectedly")
+    assert engine.rank_side_active_requests() == 0
+    assert engine.has_active_requests() is False
+
+
+def test_stale_marker_reports_zero_rank_side_active_requests(tmp_path, monkeypatch):
+    """A stale rank marker (> 45s old) must report 0 rank-side active requests."""
+    from datetime import UTC, datetime, timedelta
+
+    engine = _ready_engine(lambda request: httpx.Response(200))
+    engine._supervisor.state_dir = str(tmp_path)
+    marker_path = tmp_path / "engine-test-rank-0.json"
+    old_time = (datetime.now(UTC) - timedelta(seconds=120)).isoformat()
+    marker_path.write_text(
+        json.dumps(
+            {
+                "pid": 1234,
+                "metrics": {"active_requests": 3},
+                "updated_at": old_time,
+            }
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(distributed, "marker_owner_is_live", lambda m: True)
+
+    assert engine.rank_side_active_requests() == 0
+
+
+
+
+@pytest.mark.asyncio
+async def test_local_stop_passes_scope_to_supervisor(monkeypatch):
+    engine = _ready_engine(lambda request: httpx.Response(200, json={}))
+    calls = []
+    monkeypatch.setattr(
+        engine._supervisor, "stop", lambda **kwargs: calls.append(kwargs)
+    )
+    await engine.stop(local_only=True)
+    assert calls == [{"local_only": True}]
+    assert engine._client is None
+    assert not engine._loaded
+
+
+@pytest.mark.asyncio
+async def test_distributed_chat_recovers_reasoning_only_reply_as_content():
+    def handler(request):
+        return httpx.Response(
+            200,
+            json={
+                "choices": [
+                    {
+                        "message": {
+                            "role": "assistant",
+                            "content": None,
+                            "reasoning": "Paris is the answer.",
+                        },
+                        "finish_reason": "stop",
+                    }
+                ],
+                "usage": {"prompt_tokens": 10, "completion_tokens": 4},
+            },
+        )
+
+    engine = _ready_engine(handler)
+    try:
+        output = await engine.chat([{"role": "user", "content": "Capital?"}])
+    finally:
+        await engine._client.aclose()
+
+    assert extract_thinking(output.text) == ("", "Paris is the answer.")
+
+
+@pytest.mark.asyncio
+async def test_distributed_stream_chat_recovers_reasoning_only_reply_as_content():
+    events = [
+        {"choices": [{"delta": {"reasoning": "Paris "}, "finish_reason": None}]},
+        {"choices": [{"delta": {"reasoning": "is it."}, "finish_reason": "stop"}]},
+        {"choices": [], "usage": {"prompt_tokens": 9, "completion_tokens": 2}},
+    ]
+    content = "".join(f"data: {json.dumps(event)}\n\n" for event in events)
+    content += "data: [DONE]\n\n"
+
+    def handler(request):
+        return httpx.Response(
+            200, headers={"content-type": "text/event-stream"}, text=content
+        )
+
+    engine = _ready_engine(handler)
+    try:
+        outputs = [
+            output
+            async for output in engine.stream_chat(
+                [{"role": "user", "content": "Capital?"}]
+            )
+        ]
+    finally:
+        await engine._client.aclose()
+
+    parser = ThinkingParser()
+    for output in outputs:
+        parser.feed(output.new_text)
+    assert parser.finish() == ("", "Paris is it.")

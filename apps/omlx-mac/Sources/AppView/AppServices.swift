@@ -19,6 +19,12 @@ final class AppServices: NSObject {
     /// PR 8 — when non-nil, the AppView swaps the Models screen for the
     /// per-model ModelSettingsScreen drilled to this id.
     var modelDetailID: String?
+    /// Sub-page shown inside the per-model settings; nil is its top page.
+    /// AppView resets it whenever `modelDetailID` changes.
+    var modelDetailPage: ModelSettingsPage?
+    /// Sub-page shown inside the Ask AI screen; nil is its top page.
+    /// AppView resets it when another section is selected.
+    var askAIPage: AskAIPage?
     /// When set, AppView pulls the sidebar selection to this section on
     /// the next runloop tick and clears the request. Lets a screen
     /// imperatively navigate the user (e.g. the Profiles tab's
@@ -26,13 +32,16 @@ final class AppServices: NSObject {
     var requestedSection: AppSection?
     /// Pair with `requestedSection` to scroll the Server screen to a
     /// specific section after the deep-link lands. ContentScaffold's
-    /// `ScrollViewReader` observes this, scrolls, then nils it. Only the
-    /// Default Profile anchor is wired today — extend the enum as more
-    /// deep links land.
+    /// `ScrollViewReader` observes this, scrolls, then nils it. Extend the
+    /// enum as more deep links land.
     var requestedServerAnchor: ServerAnchor?
+    /// Quits and reopens oMLX. Set by AppDelegate.
+    @ObservationIgnored var relaunchApp: @MainActor () -> Void = {}
 
     let client: OMLXClient
     let updates: UpdateController
+    /// Keep model update results when navigating to Downloads or model settings.
+    let models = ModelsScreenVM()
     /// Read-only preset bundle (sourced from the shipped JSON + remote
     /// refresh). The per-model settings preset chip strip subscribes via
     /// Observation to react to refreshes.
@@ -49,6 +58,10 @@ final class AppServices: NSObject {
     let accuracyBench   = AccuracyBenchScreenVM()
     let contextBench    = ContextBenchScreenVM()
 
+    /// Ask AI bar. Lives for the whole app so an answer keeps streaming
+    /// while the panel is hidden.
+    let askAI = AskAIController()
+
     @ObservationIgnored
     private weak var server: ServerProcess?
 
@@ -61,6 +74,8 @@ final class AppServices: NSObject {
         // Wire Sparkle (or its stub) on the next runloop so any user prefs
         // saved on disk are applied before the first background check.
         DispatchQueue.main.async { [weak self] in
+            // The test host would otherwise check and download real releases.
+            guard !MenubarController.isRunningUnitTests else { return }
             self?.updates.bootstrap()
         }
     }
@@ -92,6 +107,10 @@ final class AppServices: NSObject {
         // in terminationHandler / @MainActor health-check Task), so we're
         // already on the main thread here.
         serverState = proc.state
+        var updated = config
+        updated.bindAddress = proc.bindAddress
+        updated.port = proc.port
+        updateConfig(updated)
     }
 
     func updateConfig(_ next: AppConfig) {
@@ -111,6 +130,13 @@ final class AppServices: NSObject {
     // MARK: - Server lifecycle (proxied to ServerProcess)
 
     var hasServer: Bool { server != nil }
+
+    var canSaveSettingsOffline: Bool {
+        switch serverState {
+        case .stopped, .failed: return true
+        default: return false
+        }
+    }
 
     @discardableResult
     func startServer() throws -> ServerProcess.StartResult? {
@@ -170,7 +196,8 @@ final class AppServices: NSObject {
         basePath: String? = nil,
         modelDir: String? = nil,
         modelDirs: [String]? = nil,
-        port: Int? = nil
+        port: Int? = nil,
+        host: String? = nil
     ) async throws {
         let normalizedBase = basePath.map(Self.normalize)
         let trimmedDir = modelDir?.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -212,21 +239,20 @@ final class AppServices: NSObject {
             self.config = updated
         }
 
-        // Fold a bundled port change into the same single restart. Mirrors
-        // applyServerEndpoint's persistence rule: the running Python server
-        // owns settings.json, so we only write AppConfig to disk when the
-        // server is offline. The HTTP client always needs the new endpoint.
-        if let port {
+        // The child is stopped. Preserve the bundled port even if a storage
+        // save above rewrote the old endpoint from AppConfig.
+        if port != nil || host != nil {
             var updated = config
-            updated.port = port
-            if server == nil { try updated.save() }
+            if let port { updated.port = port }
+            if let host { updated.bindAddress = host }
+            try AppConfig.saveServerEndpoint(basePath: updated.basePath, host: host, port: port)
             self.config = updated
-            client.configure(host: updated.host, port: port, apiKey: updated.apiKey)
+            client.configure(host: updated.host, port: updated.port, apiKey: updated.apiKey)
         }
 
         if let server {
             let baseURL = URL(fileURLWithPath: config.basePath, isDirectory: true)
-            try server.reconfigure(port: port, basePath: baseURL)
+            try server.reconfigure(bindAddress: host, port: port, basePath: baseURL)
             _ = try server.start()
         }
     }
@@ -387,36 +413,23 @@ final class AppServices: NSObject {
         }
     }
 
-    /// Persist a new host/port to AppConfig, reconfigure the running server
-    /// process, and bounce it. Without this, ServerScreenVM's port path in
-    /// `applyServerSettings` (and `saveHost` for Listen Address) would only
-    /// update the server's `settings.json`, but the next spawn still uses
-    /// the cached --host / --port arguments captured at app launch.
-    ///
-    /// The Python server is the canonical writer of `settings.json` while
-    /// it's running — the caller already PATCHed it before us, so we don't
-    /// double-write here. When the server is offline (wizard dropouts,
-    /// dev), we DO write so the next spawn reads the right values.
+    /// Apply an API-validated endpoint while live, or persist it for the next start.
     func applyServerEndpoint(host: String? = nil, port: Int? = nil) async throws {
+        let wasOffline = canSaveSettingsOffline
         let resolvedBindAddress = host ?? config.bindAddress
         let resolvedPort = port ?? config.port
-
-        var updated = config
-        updated.bindAddress = resolvedBindAddress
-        updated.port = resolvedPort
-        if server == nil {
-            try updated.save()
+        if wasOffline {
+            try AppConfig.saveServerEndpoint(basePath: config.basePath, host: host, port: port)
         }
-        self.config = updated
-
-        // The HTTP client uses the connectable host (normalises 0.0.0.0 → 127.0.0.1).
-        client.configure(host: updated.host, port: resolvedPort, apiKey: updated.apiKey)
-
         if let server {
             await server.stop()
             try server.reconfigure(bindAddress: resolvedBindAddress, port: resolvedPort)
-            _ = try server.start()
         }
+        var updated = config
+        updated.bindAddress = resolvedBindAddress
+        updated.port = resolvedPort
+        updateConfig(updated)
+        if !wasOffline { _ = try server?.start() }
     }
 
     deinit {
@@ -429,4 +442,5 @@ final class AppServices: NSObject {
 /// `.id(_:)` attached to the corresponding `SectionHeader`.
 enum ServerAnchor: String, Sendable {
     case defaultProfile = "server.defaultProfile"
+    case usageHistory = "server.usageHistory"
 }

@@ -26,7 +26,9 @@
 // PR 6) the AppView shell can react without owning the lifecycle.
 
 import Foundation
+import AppKit
 import Darwin
+import IOKit
 
 struct AutoRestartBudget {
     let maxAttempts: Int
@@ -92,14 +94,18 @@ final class ServerProcess: @unchecked Sendable {
         case portConflict(PortConflict)
     }
 
-    enum StartError: Error, CustomStringConvertible {
+    enum StartError: Error, LocalizedError, CustomStringConvertible {
         case spawnFailed(String)
+        case invalidPort
 
         var description: String {
             switch self {
             case .spawnFailed(let m): return "Spawn failed: \(m)"
+            case .invalidPort: return "Port must be a number between 1 and 65535."
             }
         }
+
+        var errorDescription: String? { description }
     }
 
     static let stateDidChangeNotification = Notification.Name("OMLXServerProcessStateDidChange")
@@ -148,6 +154,7 @@ final class ServerProcess: @unchecked Sendable {
 
     private(set) var state: State = .stopped
     private var process: Process?
+    private(set) var startupNoticeURL: URL?
     private var logHandle: FileHandle?
     private var healthTask: Task<Void, Never>?
     private var consecutiveFailures = 0
@@ -158,6 +165,7 @@ final class ServerProcess: @unchecked Sendable {
     private var lastAuxiliaryHealthyAt: Date?
     private var expectingExit       = false   // set by stop()/forceRestart() so terminationHandler doesn't trigger auto-restart
     private let logURL: URL
+    private var adoptedPID: Int32?
 
     init(
         runtime: PythonRuntime,
@@ -184,12 +192,30 @@ final class ServerProcess: @unchecked Sendable {
         return process?.isRunning == true
     }
 
-    var pid: Int32? { process?.processIdentifier }
+    var pid: Int32? { process?.processIdentifier ?? adoptedPID }
     var serverLogURL: URL { logURL }
 
+    @discardableResult
+    func adoptExternal(_ conflict: PortConflict) -> Bool {
+        guard conflict.isOMLX, let pid = conflict.pid else { return false }
+        switch state {
+        case .running, .starting, .stopping, .unresponsive:
+            return false
+        default:
+            break
+        }
+        adoptedPID = pid
+        process = nil
+        consecutiveFailures = 0
+        lastAuxiliaryHealthyAt = nil
+        update(.running(pid: pid))
+        startHealthCheckLoop()
+        return true
+    }
+
     /// Start the server. Returns .started on success, .alreadyRunning if
-    /// already up, or .portConflict if the port is busy. Throws only on
-    /// spawn-syscall failure.
+    /// already up, or .portConflict if the port is busy. Throws on invalid
+    /// persisted settings or spawn failure.
     @discardableResult
     func start() throws -> StartResult {
         switch state {
@@ -199,12 +225,20 @@ final class ServerProcess: @unchecked Sendable {
             break
         }
 
+        // Web settings may have changed since the previous child was launched.
+        let saved = try AppConfig.readSettings(basePath: basePath.path)
+        let env = ProcessInfo.processInfo.environment
+        let nextHost = env["OMLX_HOST"].flatMap { $0.isEmpty ? nil : $0 }
+            ?? saved.bindAddress ?? bindAddress
+        let nextPort = env["OMLX_PORT"].flatMap(Int.init) ?? saved.port ?? port
+        guard (1...65535).contains(nextPort) else {
+            throw StartError.invalidPort
+        }
+        try reconfigure(bindAddress: nextHost, port: nextPort)
+
         // Sync probe — fast enough on local connect refused.
         if resolver.isPortInUseSync() {
-            let conflict = PortConflict(
-                pid: resolver.findOwnerPIDSync(),
-                isOMLX: resolver.isOMLXOnPortSync()
-            )
+            let conflict = resolver.conflictSync()
             update(.failed(message: "Port \(port) in use" +
                            (conflict.isOMLX ? " (oMLX server already running)" : "")))
             postPortConflict(conflict)
@@ -235,6 +269,9 @@ final class ServerProcess: @unchecked Sendable {
                 kill(proc.processIdentifier, SIGKILL)
                 try? await Task.sleep(for: .seconds(0.5))
             }
+        } else if let externalPID = adoptedPID {
+            _ = await resolver.killExternal(externalPID, timeout: timeout)
+            removeLeftoverGPUPowerCap(serverPID: externalPID)
         }
 
         // terminationHandler updates state to .stopped; force in case it
@@ -244,6 +281,7 @@ final class ServerProcess: @unchecked Sendable {
         }
         expectingExit = false
         process = nil
+        adoptedPID = nil
         lastAuxiliaryHealthyAt = nil
         closeLog()
     }
@@ -260,8 +298,12 @@ final class ServerProcess: @unchecked Sendable {
             while proc.isRunning && Date() < deadline {
                 try? await Task.sleep(for: .milliseconds(50))
             }
+        } else if let externalPID = adoptedPID {
+            _ = await resolver.killExternal(externalPID, timeout: 2)
+            removeLeftoverGPUPowerCap(serverPID: externalPID)
         }
         process = nil
+        adoptedPID = nil
         closeLog()
         autoRestartBudget.reset()
         consecutiveFailures = 0
@@ -277,16 +319,22 @@ final class ServerProcess: @unchecked Sendable {
     /// was delayed.
     @MainActor
     func recordAuxiliaryHealthSuccess(at date: Date = Date()) {
+        // A recent response from an exited child is not evidence of a live server.
+        let livePID: Int32?
+        if let process, process.isRunning {
+            livePID = process.processIdentifier
+        } else if let externalPID = adoptedPID, kill(externalPID, 0) == 0 {
+            livePID = externalPID
+        } else {
+            livePID = nil
+        }
+        guard let livePID else { return }
         lastAuxiliaryHealthyAt = date
         autoRestartBudget.recordHealthy(at: date)
         consecutiveFailures = 0
         switch state {
-        case .starting:
-            if let pid = process?.processIdentifier {
-                update(.running(pid: pid))
-            }
-        case .unresponsive(let pid):
-            update(.running(pid: pid))
+        case .starting, .unresponsive:
+            update(.running(pid: livePID))
         default:
             break
         }
@@ -300,11 +348,12 @@ final class ServerProcess: @unchecked Sendable {
         let pid = proc.processIdentifier
         kill(pid, SIGTERM)
         let deadline = Date().addingTimeInterval(timeout)
-        while Date() < deadline {
-            if kill(pid, 0) != 0 { return }     // process gone
+        while Date() < deadline, kill(pid, 0) == 0 {
             usleep(100_000)                     // 100 ms
         }
-        kill(pid, SIGKILL)
+        if kill(pid, 0) == 0 { kill(pid, SIGKILL) }
+        // The app is quitting, so the async exit handler may never run.
+        removeLeftoverGPUPowerCap(serverPID: pid)
     }
 
     // MARK: - Internal — spawn
@@ -325,12 +374,16 @@ final class ServerProcess: @unchecked Sendable {
         let proc = Process()
         proc.executableURL = runtime.executable
         proc.arguments = makeArguments()
-        proc.environment = runtime.makeEnvironment()
+        // A per-launch notice keeps Python migration and the native alert in sync.
+        var environment = runtime.makeEnvironment()
+        let noticeURL = prepareStartupNotice()
+        environment["OMLX_STARTUP_NOTICE_PATH"] = noticeURL.path
+        proc.environment = environment
         proc.standardOutput = handle
         proc.standardError  = handle
         proc.terminationHandler = { [weak self] term in
             DispatchQueue.main.async {
-                self?.handleProcessExit(code: term.terminationStatus)
+                self?.handleProcessExit(code: term.terminationStatus, pid: term.processIdentifier)
             }
         }
 
@@ -346,11 +399,15 @@ final class ServerProcess: @unchecked Sendable {
         startHealthCheckLoop()
     }
 
-    private func handleProcessExit(code: Int32) {
+    private func handleProcessExit(code: Int32, pid: Int32) {
+        cancelHealthLoop()
+        lastAuxiliaryHealthyAt = nil
         let wasExpectingExit = expectingExit
         expectingExit = false
         process = nil
         closeLog()
+        removeLeftoverGPUPowerCap(serverPID: pid)
+        Task { @MainActor [weak self] in self?.presentStartupNotice() }
 
         if wasExpectingExit {
             update(.stopped)
@@ -365,6 +422,24 @@ final class ServerProcess: @unchecked Sendable {
         default:
             // Unexpected — log and stop.
             update(.stopped)
+        }
+    }
+
+    /// A killed server cannot remove its system-wide GPU power cap. While a
+    /// cap is set the server keeps this marker with its PID
+    /// (omlx/utils/gpu_power.py); a marker from another server is left alone.
+    private func removeLeftoverGPUPowerCap(serverPID: Int32) {
+        let marker = basePath.appendingPathComponent("gpu_power_cap.active")
+        guard let owner = try? String(contentsOf: marker, encoding: .utf8),
+              Int32(owner.trimmingCharacters(in: .whitespacesAndNewlines)) == serverPID
+        else { return }
+        let service = IOServiceGetMatchingService(
+            kIOMainPortDefault, IOServiceMatching("AGXAccelerator"))
+        guard service != 0 else { return }
+        defer { IOObjectRelease(service) }
+        let uncap: [String: Any] = ["SetMaxGPUAbsolutePower": true, "AbsoluteTarget": -1000]
+        if IORegistryEntrySetCFProperties(service, uncap as CFDictionary) == KERN_SUCCESS {
+            try? FileManager.default.removeItem(at: marker)
         }
     }
 
@@ -394,7 +469,8 @@ final class ServerProcess: @unchecked Sendable {
             guard case .starting = self.state else { return }
 
             do {
-                try self.doStart()
+                self.update(.stopped)
+                try self.start()
             } catch {
                 self.update(.failed(message: "Auto-restart failed: \(error)"))
             }
@@ -402,6 +478,41 @@ final class ServerProcess: @unchecked Sendable {
     }
 
     // MARK: - Internal — health check
+
+    func prepareStartupNotice() -> URL {
+        if let previous = startupNoticeURL {
+            try? FileManager.default.removeItem(at: previous)
+        }
+        let url = FileManager.default.temporaryDirectory
+            .appendingPathComponent("omlx-startup-\(UUID().uuidString).txt")
+        startupNoticeURL = url
+        return url
+    }
+
+    @MainActor
+    func consumeStartupNotice() -> String? {
+        guard let url = startupNoticeURL,
+              let message = try? String(contentsOf: url, encoding: .utf8) else { return nil }
+        try? FileManager.default.removeItem(at: url)
+        startupNoticeURL = nil
+        bindAddress = "127.0.0.1"
+        resolver = PortConflictResolver(host: host, port: port)
+        NotificationCenter.default.post(name: Self.stateDidChangeNotification, object: self)
+        return message
+    }
+
+    @MainActor
+    private func presentStartupNotice() {
+        guard let message = consumeStartupNotice() else { return }
+        NSApp.activate(ignoringOtherApps: true)
+        let alert = NSAlert()
+        alert.alertStyle = .warning
+        alert.messageText = "Server access is now limited to this Mac"
+        alert.informativeText = message
+        alert.addButton(withTitle: "OK")
+        alert.window.level = .floating
+        alert.runModal()
+    }
 
     private func startHealthCheckLoop() {
         cancelHealthLoop()
@@ -428,13 +539,44 @@ final class ServerProcess: @unchecked Sendable {
             return
         }
 
+        presentStartupNotice()
+        // .starting also covers restart backoff, when no child exists yet.
+        let probedProcess = process
+        let probedAdoptedPID = adoptedPID
+        let activePID: Int32
+        if let probedProcess {
+            guard probedProcess.isRunning else { return }
+            activePID = probedProcess.processIdentifier
+        } else if let probedAdoptedPID {
+            guard kill(probedAdoptedPID, 0) == 0 else {
+                adoptedPID = nil
+                cancelHealthLoop()
+                update(.stopped)
+                return
+            }
+            activePID = probedAdoptedPID
+        } else {
+            return
+        }
         let probe = await resolver.probeHealth()
+        // The child or adopted external server may have exited or been replaced while the probe was pending.
+        guard !Task.isCancelled else { return }
+        if let probedProcess {
+            guard process === probedProcess, probedProcess.isRunning else { return }
+        } else if let probedAdoptedPID {
+            guard process == nil, adoptedPID == probedAdoptedPID else { return }
+            guard kill(probedAdoptedPID, 0) == 0 else {
+                adoptedPID = nil
+                cancelHealthLoop()
+                update(.stopped)
+                return
+            }
+        }
         let now = Date()
         switch state {
         case .starting:
             if probe.ok || hasRecentAuxiliaryHealth(now: now) {
-                let pid = process?.processIdentifier ?? 0
-                markHealthy(pid: pid, at: now)
+                markHealthy(pid: activePID, at: now)
             } else {
                 logHealthProbeFailure(probe, failures: consecutiveFailures, suppressed: false)
             }

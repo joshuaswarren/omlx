@@ -66,7 +66,6 @@ class TestPolicyTextCoversEveryMechanism:
         "check_ttl_expirations",
         "request_unload",
         "unload_if_idle_unpinned",
-        "_unload_other_dflash_engines",
         "_mark_pending_unload_locked",
         "_find_pending_unload_ready_locked",
         "_entry_is_quiescent",
@@ -84,7 +83,6 @@ class TestPolicyTextCoversEveryMechanism:
             "TTL",
             "request_unload",
             "unload_if_idle_unpinned",
-            "DFlash",
             "shutdown",
             "hot_cache_budget",
         ):

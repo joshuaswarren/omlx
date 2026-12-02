@@ -12,6 +12,7 @@ Supports:
 - Reranker models: Use RerankerEngine for document reranking
 - Audio STT models: Use STTEngine for speech-to-text (Whisper, Qwen3-ASR, ...)
 - Audio TTS models: Use TTSEngine for text-to-speech (Qwen3-TTS, Kokoro, ...)
+- Decision models: Use DecisionEngine for /v1/systemone (Clef, OpenJev, d3, d1)
 """
 
 import contextlib
@@ -23,13 +24,24 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
 
+from transformers.utils.chat_template_utils import render_jinja_template
+
+from . import gguf
+from .patches.inkling2 import INKLING2_MODEL_TYPES
+
 logger = logging.getLogger(__name__)
 
-ModelType = Literal["llm", "vlm", "embedding", "reranker", "audio_stt", "audio_tts", "audio_sts"]
-EngineType = Literal["batched", "vlm", "embedding", "reranker", "audio_stt", "audio_tts", "audio_sts"]
+ModelType = Literal[
+    "llm", "vlm", "embedding", "reranker", "audio_stt", "audio_tts", "audio_sts", "decision"
+]
+EngineType = Literal[
+    "batched", "vlm", "embedding", "reranker", "audio_stt", "audio_tts", "audio_sts", "decision"
+]
+DecisionKind = Literal["clef", "openjev", "d3", "d1"]
 
 # Known VLM (Vision-Language Model) types from mlx-vlm
 VLM_MODEL_TYPES = {
+    "deepseek_v41",
     "qwen2_vl",
     "qwen2_5_vl",
     "qwen3_vl",
@@ -54,7 +66,6 @@ VLM_MODEL_TYPES = {
     "molmo2",
     "bunny_llama",
     "multi_modality",
-    "florence2",
     "deepseekocr",
     "deepseekocr_2",
     "unlimited_ocr",
@@ -62,22 +73,41 @@ VLM_MODEL_TYPES = {
     "glm_ocr",
     "minimax_m3_vl",
     "minicpmv",
+    "minicpmv4_7",
     "phi4_siglip",
     "phi4mm",
     "youtu_vl",
     "inkling",
     "inkling_mm_model",  # config model_type of Inkling Small checkpoints
+    # mlx-lm's Inkling 2 module served through the VLM engine adapter.
+    "inkling2",
+    "inkling2_loop",
     "muse_glimmer",
+    "muse_spark",
     "glm5_next",
+    "lfm3_audio",
+    "qwen3_omni_moe",
 }
 
-# Text-only model families that are implemented in mlx-vlm rather than
-# mlx-lm. They still use the VLM engine because that path loads mlx-vlm
+# Model families that are implemented in mlx-vlm rather than mlx-lm, mostly
+# text-only ones. They use the VLM engine because that path loads mlx-vlm
 # models and adapts their language model to oMLX's scheduler.
 VLM_NATIVE_TEXT_MODEL_TYPES = {
     "cohere2_moe",
+    "flint",
+    # Same mlx-vlm text tower as LFM3-VL, LFM3-Audio and LFM3-Omni.
+    "lfm3",
+    # mlx-lm ships its own deepseek_v41 without the oMLX cache and kernels.
+    "deepseek_v41",
+    "ernie5_5_moe",
     "glm5_next",
+    # Hy4 and Hy4-flash: text-only conversions have no mlx-lm module either.
+    "hy_v4_vl",
+    "hy_v4_flash",
     "minimax_m3",
+    # The VLM engine's loader also reads the earlier oMLX layout of text-only
+    # Muse Spark conversions.
+    "muse_spark",
 }
 
 # Multimodal checkpoints whose currently vendored mlx-lm implementation only
@@ -86,7 +116,29 @@ VLM_NATIVE_TEXT_MODEL_TYPES = {
 # Remove a family once mlx-vlm provides its multimodal implementation.
 MLX_LM_TEXT_ONLY_MODEL_TYPES = {
     "mimo_v2",
+    "mimo_v2_flash",
 }
+
+_MIMO_VISION_SIDECAR = Path("omnimodal/vision_encoder.safetensors")
+_MIMO_OMNIMODAL_CONFIG = Path("omnimodal/config.json")
+
+# Clef ships its decision head next to the backbone shards. It is not part of
+# the backbone index, so backbone loaders and quantizers must skip it.
+CLEF_HEAD_WEIGHTS = "joint_head.safetensors"
+CLEF_HEAD_CONFIG = "joint_head_config.json"
+_OPENJEV_HELPER = Path("helper/shim.py")
+# Decision 3.0 (vllm-sr d3) scores answer codes with an FP32 readout stored
+# next to the backbone shards, described by its decision config.
+D3_READOUT_WEIGHTS = "readout.safetensors"
+D3_DECISION_CONFIG = "decision_config.json"
+D3_FORMAT_ID = "d3-code-readout-v1"
+# Files of a decision head, not of the backbone. Quantizers copy them as is.
+DECISION_SIDECAR_WEIGHTS = (CLEF_HEAD_WEIGHTS, D3_READOUT_WEIGHTS)
+DECISION_SIDECAR_FILES = (
+    *DECISION_SIDECAR_WEIGHTS,
+    CLEF_HEAD_CONFIG,
+    D3_DECISION_CONFIG,
+)
 
 # Speculative-decoding "helper" checkpoints (dFlash / MTP / assistant drafters)
 # are never meant to be served as standalone chat models. Some declare a
@@ -95,8 +147,7 @@ MLX_LM_TEXT_ONLY_MODEL_TYPES = {
 # a plain model_type (e.g. ``qwen3``) and are only distinguishable by their
 # architecture name (``DFlashDraftModel``) or a drafter-only config block
 # (``dflash_config``). Keep these in sync with the drafter resolution in
-# engine_pool.py (~1498) and the dflash gate in engine/dflash.py when new
-# drafter families are added.
+# engine_pool.py when new drafter families are added.
 HELPER_CONFIG_MODEL_TYPE_SUFFIXES = ("_assistant", "_mtp")
 _HELPER_ARCH_TOKENS = ("draft", "assistant", "mtp")
 _HELPER_CONFIG_KEYS = ("dflash_config",)
@@ -160,11 +211,13 @@ VLM_ARCHITECTURES = {
     "MolmoForCausalLM",
     "Molmo2ForConditionalGeneration",
     "LlavaQwen2ForCausalLM",  # apple/FastVLM (all sizes)
-    "Florence2ForConditionalGeneration",
     "UnlimitedOCRForCausalLM",  # baidu/Unlimited-OCR
     "InklingForConditionalGeneration",  # thinkingmachines/Inkling-Small
     "MuseGlimmerForConditionalGeneration",  # meta-models/Muse-Glimmer-30B
+    "MuseSparkForConditionalGeneration",  # meta-models/Muse-Spark-Open-816B-A42B
     "Glm5NextForConditionalGeneration",  # zai-org/GLM-5.3-Flash
+    "HfMoondream",  # vikhyatk/moondream2 (2025 revisions), moondream/moondream3-preview
+    "Moondream",  # vikhyatk/moondream2 (2024 revisions)
 }
 
 # Known embedding model types from mlx-embeddings
@@ -199,6 +252,7 @@ EMBEDDING_ARCHITECTURES = {
     "SiglipModel",
     "SiglipVisionModel",
     "SiglipTextModel",
+    "EmbeddingGemma2Model",  # via mlx-vlm; has vision_config, checked before VLM
 }
 
 # Supported reranker architectures
@@ -253,9 +307,10 @@ RERANKER_ARCHITECTURES = SUPPORTED_RERANKER_ARCHITECTURES | UNSUPPORTED_RERANKER
 # multimodal models (e.g., MiniCPM-o) won't trigger this.
 # Note: "whisper" and "qwen3_tts" were previously listed here but are now
 # handled as audio types (audio_stt / audio_tts) — see AUDIO_* sets below.
-UNSUPPORTED_MODEL_TYPES: set[str] = set()
 
-UNSUPPORTED_ARCHITECTURES: set[str] = set()
+# Florence-2 is an encoder-decoder; its decoder cache cannot join a batch.
+UNSUPPORTED_ARCHITECTURES: set[str] = {"Florence2ForConditionalGeneration"}
+UNSUPPORTED_MODEL_TYPES: set[str] = {"florence2"}
 
 # ---------------------------------------------------------------------------
 # Audio model detection — dynamically loaded from mlx-audio when available
@@ -270,8 +325,9 @@ UNSUPPORTED_ARCHITECTURES: set[str] = set()
 # Some base LLM model_types (qwen3, llama, …) collide with mlx-audio TTS
 # model directory names because mlx-audio extends these architectures for
 # audio.  We exclude them so a plain Qwen3 LLM is not misdetected as TTS.
+# mlx-audio maps "mimo" to its MiMo ASR model; MiMo-7B LLMs use that type too.
 
-_LLM_TYPE_COLLISIONS = {"qwen3", "llama", "dense"}
+_LLM_TYPE_COLLISIONS = {"qwen3", "llama", "dense", "mimo"}
 
 
 def _build_audio_detection_sets():
@@ -344,6 +400,8 @@ AUDIO_TTS_ARCHITECTURES = {
     "VibeVoiceForConditionalGeneration",
     "VibeVoiceStreamingForConditionalGenerationInference",
     "KugelAudioForConditionalGeneration",
+    # Ming-3.0-tts ships model_type "dense", which is an LLM collision name.
+    "BailingMMNativeForConditionalGeneration",
 }
 
 AUDIO_STS_ARCHITECTURES = {
@@ -353,18 +411,21 @@ AUDIO_STS_ARCHITECTURES = {
     "LFM2AudioModel",
 }
 
-# STT families whose mlx-audio implementations accept incremental audio
-# input (push-based realtime decoding): whisper via the AlignAtt
-# StreamingDecoder, voxtral_realtime via VoxtralStreamingSession. Gates
-# the realtime transcription WebSocket and the admin chat mic button.
-REALTIME_STT_MODEL_TYPES = {"whisper", "voxtral_realtime"}
+# Voice models with a /v1/realtime backend, served by the VLM engine.
+REALTIME_VOICE_MODEL_TYPES = frozenset({"lfm3_audio", "lfm3_omni", "qwen3_omni_moe"})
+
+
+def is_realtime_voice_model(config_model_type: str, config: dict | None = None) -> bool:
+    """True when the model can hold a spoken conversation on /v1/realtime."""
+    if config_model_type not in REALTIME_VOICE_MODEL_TYPES:
+        return False
+    # Thinker-only Qwen3-Omni checkpoints have no talker to speak with.
+    return (config or {}).get("enable_audio_output", True) is not False
 
 
 def is_realtime_stt_model(model_type: str, config_model_type: str) -> bool:
-    """True when an audio_stt model supports push-based realtime decoding."""
-    if model_type != "audio_stt":
-        return False
-    return (config_model_type or "").lower() in REALTIME_STT_MODEL_TYPES
+    """True when an audio_stt model can serve the realtime WebSocket."""
+    return model_type == "audio_stt"
 
 
 @dataclass
@@ -378,12 +439,16 @@ class DiscoveredModel:
     estimated_size: int  # Estimated memory usage in bytes
     text_only_size: int = 0  # Language-only estimate for VLM checkpoints (0 = n/a)
     config_model_type: str = ""  # Raw model_type from config.json (e.g., "deepseekocr_2")
+    realtime_voice: bool = False  # Its model type and config allow /v1/realtime
     thinking_default: bool | None = None  # True if model thinks by default, False if not, None if unknown
     preserve_thinking_default: bool | None = None  # True when template supports preserve_thinking (Qwen 3.6+)
+    reasoning_efforts: list[str] | None = None  # Template effort levels (None = no effort)
     model_context_length: int | None = None  # Declared context length from config.json (None if unknown)
     source_type: str = "local"  # "local" or "hf_cache"
     source_repo_id: str | None = None  # HuggingFace repo id for cache-backed models
     is_helper: bool = False  # Speculative-decoding drafter (dFlash/Assistant/MTP)
+    model_format: str | None = None  # "gguf": served by an external engine only
+    source_path: str | None = None  # The GGUF file a generated folder links to
 
 
 @dataclass(frozen=True)
@@ -426,6 +491,67 @@ def _is_unsupported_model(model_path: Path) -> bool:
     return normalized in UNSUPPORTED_MODEL_TYPES or model_type in UNSUPPORTED_MODEL_TYPES
 
 
+def _model_name_hint(model_path: Path) -> str:
+    """
+    Return the lowercased name used by the directory-name heuristics.
+
+    HF Hub cache snapshots live at ``models--Org--Name/snapshots/<commit>``,
+    so their directory name is a commit hash. Use the repo name there,
+    otherwise the model directory name.
+    """
+    if model_path.parent.name == "snapshots":
+        decoded = _decode_hf_cache_model_id(model_path.parent.parent)
+        if decoded is not None:
+            return decoded[1].rsplit("/", 1)[-1].lower()
+    return model_path.name.lower()
+
+
+def _is_d3_decision_config(path: Path) -> bool:
+    try:
+        with open(path) as f:
+            return json.load(f).get("format_id") == D3_FORMAT_ID
+    except (OSError, ValueError, AttributeError):
+        return False
+
+
+def decision_kind(model_path: Path, config: dict | None = None) -> DecisionKind | None:
+    """Return the decision-model family of a checkpoint, or None.
+
+    Clef is identified by its joint head files and Decision 3.0 by its
+    readout and decision config. LiquidAI d1 declares ``D1Model`` on an
+    LFM3-VL or LFM3-Omni config. OpenJev is a plain Qwen3.5 checkpoint, so it
+    is identified by its helper directory or, for MLX conversions without the
+    helper, by the directory name.
+    """
+    if (model_path / CLEF_HEAD_WEIGHTS).is_file() and (
+        model_path / CLEF_HEAD_CONFIG
+    ).is_file():
+        return "clef"
+    if (model_path / D3_READOUT_WEIGHTS).is_file() and _is_d3_decision_config(
+        model_path / D3_DECISION_CONFIG
+    ):
+        return "d3"
+    if config is None:
+        try:
+            with open(model_path / "config.json") as f:
+                config = json.load(f)
+        except (OSError, ValueError):
+            return None
+    model_type = config.get("model_type")
+    if model_type in {"lfm3_vl", "lfm3_omni"} and (
+        "D1Model" in (config.get("architectures") or ())
+        or str((config.get("auto_map") or {}).get("AutoModel", "")).endswith("D1Model")
+    ):
+        return "d1"
+    if model_type != "qwen3_5":
+        return None
+    if (model_path / _OPENJEV_HELPER).is_file() or "openjev" in _model_name_hint(
+        model_path
+    ):
+        return "openjev"
+    return None
+
+
 def _is_causal_lm_reranker(model_path: Path) -> bool:
     """
     Heuristic check for CausalLM models fine-tuned as rerankers.
@@ -435,7 +561,7 @@ def _is_causal_lm_reranker(model_path: Path) -> bool:
     scoring. We detect them by checking the model directory name for "reranker"
     or "rerank" keywords, since config.json is identical to a standard LLM.
     """
-    name_lower = model_path.name.lower()
+    name_lower = _model_name_hint(model_path)
     return "reranker" in name_lower or "rerank" in name_lower
 
 
@@ -448,7 +574,7 @@ def _is_causal_lm_embedding(model_path: Path) -> bool:
     weights. We detect them by checking the model directory name for "embedding"
     or "embed" keywords, since config.json is identical to a standard LLM.
     """
-    name_lower = model_path.name.lower()
+    name_lower = _model_name_hint(model_path)
     return "embedding" in name_lower or "embed" in name_lower
 
 
@@ -553,14 +679,15 @@ def _has_vision_subconfig(config: dict) -> bool:
     """
     Return True if ``config`` carries evidence of a vision sub-config.
 
-    Three keys cover the conventions in the wild:
+    Vision configuration conventions:
 
+    - ``vision_n_layers`` - DeepSeek V4 uses a positive layer count.
     - ``vision_config`` — most VLMs (Qwen2-VL, Gemma3, LLaVA-Next, ...).
     - ``vit_config`` — Molmo / Molmo2 family.
     - ``mm_vision_tower`` — older LLaVA family including FastVLM's
       ``llava_qwen2``.
 
-    All three are non-empty checks: text-only quants of VLM families can
+    The nested configurations use non-empty checks: text-only quants of VLM families can
     leave an empty ``vision_config: {}`` stub behind after stripping the
     vision tower (#2385), and key presence alone would misclassify them
     as VLM.
@@ -569,7 +696,11 @@ def _has_vision_subconfig(config: dict) -> bool:
     paths (``oq``, admin model info) that need to ask "is this a VLM?".
     """
     return (
-        bool(config.get("vision_config"))
+        (
+            config.get("model_type") == "deepseek_v4"
+            and (config.get("vision_n_layers") or 0) > 0
+        )
+        or bool(config.get("vision_config"))
         or bool(config.get("vit_config"))
         or bool(config.get("mm_vision_tower"))
     )
@@ -600,11 +731,15 @@ def detect_model_type(model_path: Path) -> ModelType:
        ``mm_vision_tower`` — see :func:`_has_vision_subconfig`)
     7. Audio model detection (STT/TTS/STS)
 
+    Decision models (see :func:`decision_kind`) are checked first because
+    their backbones look like ordinary VLM checkpoints.
+
     Args:
         model_path: Path to model directory
 
     Returns:
-        Model type: "llm", "vlm", "embedding", "reranker", "audio_stt", "audio_tts", or "audio_sts"
+        Model type: "llm", "vlm", "embedding", "reranker", "audio_stt",
+        "audio_tts", "audio_sts", or "decision"
     """
     config_path = model_path / "config.json"
     if not config_path.exists():
@@ -615,6 +750,9 @@ def detect_model_type(model_path: Path) -> ModelType:
             config = json.load(f)
     except (json.JSONDecodeError, IOError):
         return "llm"
+
+    if decision_kind(model_path, config) is not None:
+        return "decision"
 
     # Check architectures field for reranker first (more specific)
     architectures = config.get("architectures", [])
@@ -678,10 +816,18 @@ def detect_model_type(model_path: Path) -> ModelType:
         )
 
     if normalized_type in MLX_LM_TEXT_ONLY_MODEL_TYPES:
+        has_mimo_vision = (
+            normalized_type in {"mimo_v2", "mimo_v2_flash"}
+            and (model_path / _MIMO_VISION_SIDECAR).is_file()
+            and (model_path / _MIMO_OMNIMODAL_CONFIG).is_file()
+        )
+        if has_mimo_vision:
+            logger.info("%s detected with MiMo omnimodal vision sidecar", model_type)
+            return "vlm"
         if _has_vision_subconfig(config):
             logger.warning(
-                "%s carries multimodal configuration, but the available mlx-lm "
-                "implementation is text-only; using the LLM engine",
+                "%s carries multimodal configuration, but no supported vision "
+                "sidecar is present; using the LLM engine",
                 model_type,
             )
         return "llm"
@@ -712,11 +858,16 @@ def detect_model_type(model_path: Path) -> ModelType:
 
     # Check for VLM: model_type field (only if vision capabilities are present)
     # Some model families (e.g., qwen3_5_moe) have both VLM and text-only variants.
-    # Text-only quants won't carry a vision sub-config. gemma4_unified and
-    # diffusion_gemma are exceptions: they are served by mlx-vlm regardless of
-    # vision_config presence in config.json.
+    # Text-only quants won't carry a vision sub-config. gemma4_unified,
+    # diffusion_gemma, lfm3_audio and qwen3_omni_moe are exceptions: they are
+    # served by mlx-vlm regardless of vision_config presence in config.json.
     if normalized_type in VLM_MODEL_TYPES:
-        if normalized_type in {"gemma4_unified", "diffusion_gemma"}:
+        if normalized_type in {
+            "gemma4_unified",
+            "diffusion_gemma",
+            "lfm3_audio",
+            "qwen3_omni_moe",
+        }:
             logger.info(
                 f"{model_type} detected as VLM (mlx-vlm native model)"
             )
@@ -778,38 +929,40 @@ def detect_model_type(model_path: Path) -> ModelType:
     return "llm"
 
 
-def detect_thinking_default(model_path: Path) -> bool | None:
-    """Detect a model's effective thinking default from local metadata.
-
-    Inspects the Jinja chat template for ``enable_thinking`` references and
-    determines the default behaviour, including narrow model-family serving
-    recommendations when the raw template deliberately defaults to opt-in:
-
-    * **True** — model thinks by default (e.g. Qwen 3.x: only suppresses
-      thinking when ``enable_thinking is false``; Laguna: Poolside recommends
-      servers pass ``enable_thinking=true`` by default).
-    * **False** — model suppresses thinking by default (e.g. Gemma 4: only
-      enables thinking when ``enable_thinking`` is truthy,
-      ``default(false)``).
-    * **None** — template does not reference ``enable_thinking`` (model has
-      no thinking toggle).
-    """
-    # Try standalone Jinja file first, then tokenizer_config.json
-    template_text = None
+def _read_chat_template_text(model_path: Path) -> str | None:
+    """Return the chat template from chat_template.jinja or tokenizer_config.json."""
     jinja_path = model_path / "chat_template.jinja"
     if jinja_path.exists():
         with contextlib.suppress(OSError):
-            template_text = jinja_path.read_text(encoding="utf-8")
+            return jinja_path.read_text(encoding="utf-8")
 
+    tc_path = model_path / "tokenizer_config.json"
+    if tc_path.exists():
+        try:
+            with open(tc_path) as f:
+                template = json.load(f).get("chat_template")
+        except Exception:
+            return None
+        if isinstance(template, str):
+            return template
+    return None
+
+
+def detect_thinking_default(
+    model_path: Path, template_text: str | None = None
+) -> bool | None:
+    """Detect a model's effective thinking default from local metadata.
+
+    Renders the chat template without ``enable_thinking`` and compares the
+    prompt with explicit True and False renders:
+
+    * **True** - model thinks by default (e.g. Qwen 3.x, GLM-4.6V; Laguna:
+      Poolside recommends servers pass ``enable_thinking=true`` by default).
+    * **False** - model suppresses thinking by default (e.g. Gemma 4).
+    * **None** - template has no thinking toggle, or the probe cannot decide.
+    """
     if template_text is None:
-        tc_path = model_path / "tokenizer_config.json"
-        if tc_path.exists():
-            try:
-                with open(tc_path) as f:
-                    tc = json.load(f)
-                template_text = tc.get("chat_template")
-            except Exception:
-                pass
+        template_text = _read_chat_template_text(model_path)
 
     if not template_text or "enable_thinking" not in template_text:
         return None
@@ -825,23 +978,30 @@ def detect_thinking_default(model_path: Path) -> bool | None:
     if model_config.get("model_type") == "laguna":
         return True
 
-    # Heuristic: if the template only disables thinking when explicitly
-    # ``enable_thinking is false``, then thinking is ON by default.
-    # If the template requires ``enable_thinking`` to be truthy or uses
-    # ``default(false)``, then thinking is OFF by default.
-    if "enable_thinking is false" in template_text:
-        return True  # ON by default (Qwen pattern)
-    # An explicit ``enable_thinking | default(true)`` filter states the ON
-    # default directly. It must be anchored and checked before the broad
-    # ``default(false)`` scan: a template may default *other* flags to false
-    # (e.g. ``preserve_thinking | default(false)``, Laguna S-2.1) without
-    # changing its thinking default.
-    if re.search(r"enable_thinking\s*\|\s*default\(true\)", template_text):
+    try:
+        silent = _render_generation_prompt(template_text)
+        enabled = _render_generation_prompt(template_text, enable_thinking=True)
+        disabled = _render_generation_prompt(template_text, enable_thinking=False)
+    except Exception as e:
+        logger.debug("Thinking default probe failed for %s: %s", model_path, e)
+        return None
+    if enabled == disabled:
+        return None
+    if silent == enabled:
         return True
-    if "default(false)" in template_text or "enable_thinking)" in template_text:
-        return False  # OFF by default (Gemma pattern)
-
+    if silent == disabled:
+        return False
     return None
+
+
+def _render_generation_prompt(template_text: str, **kwargs) -> str:
+    rendered, _ = render_jinja_template(
+        conversations=[[{"role": "user", "content": "Hello"}]],
+        chat_template=template_text,
+        add_generation_prompt=True,
+        **kwargs,
+    )
+    return rendered[0]
 
 
 # Context-length keys, in priority order. Order mirrors HuggingFace
@@ -919,7 +1079,9 @@ def _read_model_context_length(model_path: Path) -> int | None:
     return None
 
 
-def detect_preserve_thinking(model_path: Path) -> bool | None:
+def detect_preserve_thinking(
+    model_path: Path, template_text: str | None = None
+) -> bool | None:
     """Detect whether a model's chat template supports ``preserve_thinking``.
 
     Qwen 3.6+ templates strip ``<think>`` blocks from historical assistant
@@ -931,26 +1093,53 @@ def detect_preserve_thinking(model_path: Path) -> bool | None:
         True if the template references ``preserve_thinking`` (should be
         enabled), None otherwise (template has no such flag).
     """
-    template_text = None
-    jinja_path = model_path / "chat_template.jinja"
-    if jinja_path.exists():
-        with contextlib.suppress(OSError):
-            template_text = jinja_path.read_text(encoding="utf-8")
-
     if template_text is None:
-        tc_path = model_path / "tokenizer_config.json"
-        if tc_path.exists():
-            try:
-                with open(tc_path) as f:
-                    tc = json.load(f)
-                template_text = tc.get("chat_template")
-            except Exception:
-                pass
+        template_text = _read_chat_template_text(model_path)
 
     if not template_text or "preserve_thinking" not in template_text:
         return None
 
     return True
+
+
+REASONING_EFFORT_LEVELS = ("low", "medium", "high", "xhigh", "max")
+# `reasoning_effort == 'low'` or `reasoning_effort (not) in ['low', 'high']`.
+_EFFORT_CHECK = re.compile(
+    r"reasoning_effort\s*(?:==|(?:not\s+)?in)\s*"
+    r"([\[(][^\])]*[\])]|'[^']*'|\"[^\"]*\")"
+)
+_QUOTED = re.compile(r"['\"]([^'\"]+)['\"]")
+# `reasoning_effort in levels` where the template sets `levels` to a literal.
+_EFFORT_NAME_CHECK = re.compile(r"reasoning_effort\s+(?:not\s+)?in\s+([A-Za-z_]\w*)")
+_DICT_KEY = re.compile(r"['\"]([^'\"]+)['\"]\s*:")
+
+
+def detect_reasoning_effort(
+    model_path: Path, template_text: str | None = None
+) -> list[str] | None:
+    """Return the effort levels the chat template accepts.
+
+    None means the template does not read ``reasoning_effort``. An empty list
+    means it reads the value but names none of the standard levels.
+    """
+    if template_text is None:
+        template_text = _read_chat_template_text(model_path)
+    if not template_text or "reasoning_effort" not in template_text:
+        return None
+    named = set()
+    for match in _EFFORT_CHECK.finditer(template_text):
+        named.update(_QUOTED.findall(match.group(1)))
+    for match in _EFFORT_NAME_CHECK.finditer(template_text):
+        literal = re.search(
+            rf"set\s+{match.group(1)}\s*=\s*(\{{[^}}]*\}}|\[[^\]]*\]|\([^)]*\))",
+            template_text,
+        )
+        if literal is not None:
+            text = literal.group(1)
+            # A dict literal names the accepted levels as its keys.
+            pattern = _DICT_KEY if text.startswith("{") else _QUOTED
+            named.update(pattern.findall(text))
+    return [level for level in REASONING_EFFORT_LEVELS if level in named]
 
 
 def estimate_model_size(model_path: Path) -> int:
@@ -1079,6 +1268,17 @@ def estimate_text_only_model_size(model_path: Path) -> int:
 def _is_adapter_dir(path: Path) -> bool:
     """Check if a directory contains a LoRA/PEFT adapter (has adapter_config.json)."""
     return (path / "adapter_config.json").exists()
+
+
+def _register_adapter(adapters: dict[str, str], path: Path, adapter_id: str) -> None:
+    if adapter_id in adapters:
+        logger.warning(
+            f"Duplicate LoRA adapter id '{adapter_id}' at {path}, "
+            f"keeping {adapters[adapter_id]}"
+        )
+        return
+    adapters[adapter_id] = str(path)
+    logger.info(f"Found LoRA adapter: {adapter_id}")
 
 
 def _is_model_dir(path: Path) -> bool:
@@ -1336,14 +1536,26 @@ def _resolve_hf_cache_entry(path: Path) -> HfCacheEntry | None:
     if not snapshots_dir.is_dir():
         return None
 
+    ref_files = []
     for ref_name in ("main", "master"):
+        ref_file = path / "refs" / ref_name
+        if not ref_file.exists():
+            continue
+        ref_files.append(ref_file)
         try:
-            commit_hash = (path / "refs" / ref_name).read_text().strip()
-        except OSError:
+            commit_hash = ref_file.read_text().strip()
+        except (OSError, ValueError):
+            # ValueError covers UnicodeDecodeError: a stray byte in the ref file
             continue
         snapshot = snapshots_dir / commit_hash
         if snapshot.is_dir():
             return HfCacheEntry(snapshot, model_id, source_repo_id)
+
+    if ref_files:
+        logger.warning(
+            "Could not resolve pinned revision from %s — falling back to newest snapshot",
+            ", ".join(str(f) for f in ref_files),
+        )
 
     snapshots = [
         p
@@ -1407,13 +1619,95 @@ def _is_helper_checkpoint(model_path: Path) -> bool:
     return is_helper_model_config(config)
 
 
+def _is_deepseek_v41_loadable_config(config) -> bool:
+    """Recognize official, oMLX-converted, and declared affine V4.1 checkpoints.
+
+    This also admits checkpoints without MLX shard metadata or repo names.
+    False leaves generic discovery heuristics in control; it does not reject loading.
+    """
+    if not isinstance(config, dict) or config.get("model_type") != "deepseek_v41":
+        return False
+    spec = config.get("omlx_deepseek_v41")
+    if isinstance(spec, dict):
+        return spec.get("version") == 1
+    if spec is not None:
+        return False
+    quantization = config.get("quantization")
+    if quantization is None:
+        return True
+    if not isinstance(quantization, dict):
+        return False
+    bits = quantization.get("bits")
+    group_size = quantization.get("group_size")
+    if quantization.get("mode", "affine") != "affine":
+        return False
+    if not _declared_int(bits) or not _declared_int(group_size):
+        return False
+    # `source_quantization_spec` rejects a non-affine per-module override too.
+    return not any(
+        isinstance(entry, dict) and entry.get("mode", "affine") != "affine"
+        for entry in quantization.values()
+    )
+
+
+def _declared_int(value) -> bool:
+    """JSON booleans are ints in Python; a declared width/group is not one."""
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def is_ernie5_5_release_config(config: dict) -> bool:
+    """True for the FP4 or FP8 ERNIE 5.5 release its loader repacks."""
+    quantization = config.get("quantization_config")
+    return (
+        config.get("model_type") == "ernie5_5_moe"
+        and config.get("quantization") is None
+        and isinstance(quantization, dict)
+        and quantization.get("quant_method") == "fp8"
+        and quantization.get("weight_block_size") == [128, 128]
+    )
+
+
+def is_inkling2_release_config(config: dict) -> bool:
+    """True for the ModelOpt Inkling 2 release its loader repacks."""
+    quantization = config.get("quantization_config")
+    return (
+        config.get("model_type") in INKLING2_MODEL_TYPES
+        and not isinstance(config.get("quantization"), dict)
+        and isinstance(quantization, dict)
+        and quantization.get("quant_method") == "modelopt"
+    )
+
+
 def _is_hf_cache_mlx_compatible(model_dir: Path, source_repo_id: str) -> bool:
     """Heuristic for HF cache entries that can be loaded without conversion."""
     if not _is_model_dir(model_dir):
         return False
+    try:
+        config = json.loads((model_dir / "config.json").read_text())
+    except (OSError, ValueError):
+        config = {}
+    if (
+        isinstance(config, dict)
+        and config.get("model_type") == "k2_horizon"
+        and not config.get("model_file")
+    ):
+        try:
+            from .patches.k2_horizon.checkpoint import checkpoint_files
+
+            checkpoint_files(model_dir)
+            return True
+        except (OSError, ValueError, TypeError, KeyError) as error:
+            logger.debug("Invalid K2 cache checkpoint %s: %s", source_repo_id, error)
+            return False
     if not list(model_dir.glob("model*.safetensors")):
         logger.debug(f"Skipping HF cache model without model*.safetensors: {source_repo_id}")
         return False
+    if _is_deepseek_v41_loadable_config(config):
+        logger.info(
+            "Treating HF cache model as MLX-compatible DeepSeek V4.1 checkpoint: "
+            f"{source_repo_id}"
+        )
+        return True
     if _safetensors_has_mlx_metadata(model_dir):
         return True
 
@@ -1431,8 +1725,43 @@ def _is_hf_cache_mlx_compatible(model_dir: Path, source_repo_id: str) -> bool:
         )
         return True
 
+    if isinstance(config, dict) and (
+        is_ernie5_5_release_config(config) or is_inkling2_release_config(config)
+    ):
+        logger.info(
+            f"Treating HF cache model as repacked by an oMLX loader: {source_repo_id}"
+        )
+        return True
+
     logger.debug(f"Skipping non-MLX HF cache model: {source_repo_id}")
     return False
+
+
+def _gemma4_text_only_wants_vlm_engine(config: dict) -> bool:
+    """True for a text-only gemma4 whose merged MTP head only mlx-vlm drives."""
+    model_type = str(config.get("model_type") or "").lower().replace("-", "_")
+    if model_type != "gemma4":
+        return False
+    if _has_vision_subconfig(config):
+        return False
+    return _has_merged_mtp_head(config)
+
+
+def _has_merged_mtp_head(config: dict) -> bool:
+    text_config = config.get("text_config")
+    if not isinstance(text_config, dict):
+        return False
+    return isinstance(text_config.get("mtp_assistant_config"), dict)
+
+
+def _gemma4_text_only_prefers_llm_engine(config: dict) -> bool:
+    """True for a text-only Gemma 4 with no MTP head; mlx-lm serves it cheaper."""
+    model_type = str(config.get("model_type") or "").lower().replace("-", "_")
+    if model_type not in ("gemma4", "gemma4_unified"):
+        return False
+    if _has_vision_subconfig(config) or config.get("audio_config") is not None:
+        return False
+    return not _has_merged_mtp_head(config)
 
 
 def _register_model(
@@ -1480,6 +1809,8 @@ def _register_model(
             engine_type = "audio_tts"
         elif model_type == "audio_sts":
             engine_type = "audio_sts"
+        elif model_type == "decision":
+            engine_type = "decision"
         else:
             engine_type = "batched"
         estimated_size = estimate_model_size(model_dir)
@@ -1491,17 +1822,42 @@ def _register_model(
         # and flag speculative-decoding drafters (dFlash/Assistant/MTP).
         config_model_type = ""
         is_helper = False
+        # The routing below reads this even when config.json does not parse.
+        _config: dict = {}
         try:
             import json
             with open(model_dir / "config.json") as f:
-                _config = json.load(f)
+                loaded = json.load(f)
+            if isinstance(loaded, dict):
+                _config = loaded
             config_model_type = _config.get("model_type", "")
             is_helper = is_helper_model_config(_config)
         except Exception:
             pass
 
-        thinking_default = detect_thinking_default(model_dir)
-        preserve_thinking_default = detect_preserve_thinking(model_dir)
+        # Keep text-only capability metadata when selecting the VLM MTP engine.
+        if model_type == "llm" and _gemma4_text_only_wants_vlm_engine(_config):
+            engine_type = "vlm"
+            logger.info(
+                "%s is text-only Gemma 4 with a merged MTP head; serving it "
+                "on the VLM engine, which can drive that head",
+                model_id,
+            )
+        elif engine_type == "vlm" and _gemma4_text_only_prefers_llm_engine(_config):
+            # Integrations use model_type to advertise image support.
+            engine_type = "batched"
+            model_type = "llm"
+            text_only_size = 0
+            logger.info(
+                "%s is text-only Gemma 4 with no merged MTP head; serving it "
+                "on the LLM engine, which carries less overhead",
+                model_id,
+            )
+
+        template_text = _read_chat_template_text(model_dir)
+        thinking_default = detect_thinking_default(model_dir, template_text)
+        preserve_thinking_default = detect_preserve_thinking(model_dir, template_text)
+        reasoning_efforts = detect_reasoning_effort(model_dir, template_text)
         model_context_length = _read_model_context_length(model_dir)
 
         models[model_id] = DiscoveredModel(
@@ -1512,8 +1868,10 @@ def _register_model(
             estimated_size=estimated_size,
             text_only_size=text_only_size,
             config_model_type=config_model_type,
+            realtime_voice=is_realtime_voice_model(config_model_type, _config),
             thinking_default=thinking_default,
             preserve_thinking_default=preserve_thinking_default,
+            reasoning_efforts=reasoning_efforts,
             model_context_length=model_context_length,
             source_type=source_type,
             source_repo_id=source_repo_id,
@@ -1535,12 +1893,109 @@ def _register_model(
         logger.error(f"Failed to discover model {model_id}: {e}")
 
 
+# Prebuilt Splash packages, by their manifest's format, and the MLX model
+# that holds the same weights. Splash stopped loading packages in 1.3.1.
+_SPLASH_PACKAGE_REPLACEMENTS = {
+    "splash-packed-q4": "mlx-community/Qwen3.8-27B-4bit",
+    "splash-packed-q4-moe": "mlx-community/Qwen3.6-35B-A3B-4bit",
+}
+
+
+def _skip_splash_package(folder: Path) -> bool:
+    """Log and skip a Splash package, which nothing loads any more."""
+    try:
+        manifest = json.loads((folder / "manifest.json").read_text())
+    except (OSError, ValueError):
+        return False
+    package_format = manifest.get("format") if isinstance(manifest, dict) else None
+    name = package_format.get("name") if isinstance(package_format, dict) else None
+    replacement = _SPLASH_PACKAGE_REPLACEMENTS.get(name)
+    if replacement is None:
+        return False
+    logger.warning(
+        f"Skipping {folder}: a Splash package, a prebuilt format Splash stopped "
+        f"loading in 1.3.1; {replacement} holds the same weights"
+    )
+    return True
+
+
+def _register_gguf_model(
+    models: dict[str, DiscoveredModel],
+    model: gguf.GgufModel,
+    gguf_root: Path,
+    *,
+    source_type: str,
+    source_repo_id: str | None,
+) -> None:
+    if model.model_id in models:
+        logger.warning(
+            f"Duplicate model_id '{model.model_id}' found at {model.path}, "
+            f"keeping version from {models[model.model_id].model_path}"
+        )
+        return
+    try:
+        folder = gguf.prepare_model_folder(model, gguf_root)
+        config = json.loads((folder / gguf.CONFIG_FILE).read_text())
+        model_type: ModelType = "vlm" if "vision_config" in config else "llm"
+        template_text = _read_chat_template_text(folder)
+        models[model.model_id] = DiscoveredModel(
+            model_id=model.model_id,
+            model_path=str(folder),
+            model_type=model_type,
+            engine_type="vlm" if model_type == "vlm" else "batched",
+            estimated_size=gguf.model_size(model),
+            config_model_type=config.get("model_type", ""),
+            thinking_default=detect_thinking_default(folder, template_text),
+            preserve_thinking_default=detect_preserve_thinking(folder, template_text),
+            reasoning_efforts=detect_reasoning_effort(folder, template_text),
+            model_context_length=_read_model_context_length(folder),
+            source_type=source_type,
+            source_repo_id=source_repo_id,
+            model_format="gguf",
+            source_path=str(model.path),
+        )
+        logger.info(
+            f"Discovered GGUF model: {model.model_id} "
+            f"({config.get('model_type')}, {model.path})"
+        )
+    except Exception as e:
+        logger.warning(f"Skipping GGUF model {model.model_id} at {model.path}: {e}")
+
+
+def _register_gguf_folder(
+    models: dict[str, DiscoveredModel],
+    folder: Path,
+    gguf_root: Path | None,
+    *,
+    source_type: str = "local",
+    source_repo_id: str | None = None,
+) -> bool:
+    """Register each GGUF model in ``folder``; False if it is no GGUF folder.
+
+    Without ``gguf_root`` the folder is claimed but nothing is registered, so
+    the config.json a GGUF repo ships never registers it as a checkpoint.
+    """
+    if not gguf.is_gguf_folder(folder):
+        return False
+    if gguf_root is not None:
+        for model in gguf.find_models(folder):
+            _register_gguf_model(
+                models,
+                model,
+                gguf_root,
+                source_type=source_type,
+                source_repo_id=source_repo_id,
+            )
+    return True
+
+
 def model_display_name(
     model_id: str,
     model_path: str | Path | None,
     model_dirs: list[Path],
     *,
     source_repo_id: str | None = None,
+    source_path: str | Path | None = None,
 ) -> str:
     """Return the org-qualified display name for a discovered model.
 
@@ -1551,6 +2006,11 @@ def model_display_name(
     same leaf directory name stay distinguishable.
     """
     repo_id = (source_repo_id or "").strip()
+    if source_path:
+        # A GGUF is <owner>/<file>: a repo holds several of them.
+        owner = repo_id.split("/", 1)[0] if "/" in repo_id else None
+        owner = owner or _owner_folder(Path(source_path), model_dirs)
+        return f"{owner}/{model_id}" if owner else model_id
     if "/" in repo_id:
         return repo_id
 
@@ -1580,7 +2040,27 @@ def model_display_name(
     return model_id
 
 
-def discover_models(model_dir: Path) -> dict[str, DiscoveredModel]:
+def _owner_folder(path: Path, model_dirs: list[Path]) -> str | None:
+    """The owner folder of ``<model dir>/<owner>/<repo>/<file>``, or None."""
+    try:
+        # The file itself may link elsewhere; its folder places it.
+        folder = path.expanduser().parent.resolve()
+    except (OSError, RuntimeError):
+        return None
+    for model_dir in model_dirs:
+        try:
+            parts = folder.relative_to(Path(model_dir).expanduser().resolve()).parts
+        except (OSError, RuntimeError, ValueError):
+            continue
+        return parts[0] if len(parts) >= 2 else None
+    return None
+
+
+def discover_models(
+    model_dir: Path,
+    gguf_root: Path | None = None,
+    adapters: dict[str, str] | None = None,
+) -> dict[str, DiscoveredModel]:
     """
     Scan model directory with two-level discovery.
 
@@ -1603,13 +2083,20 @@ def discover_models(model_dir: Path) -> dict[str, DiscoveredModel]:
 
     If a first-level subdirectory has config.json, it's treated as a model.
     Otherwise, its children are scanned for models (organization folder).
+    A folder of GGUF files registers one model per GGUF, each backed by a
+    folder generated under ``gguf_root`` (see omlx/gguf.py).
 
     Args:
         model_dir: Path to directory containing model subdirectories
+        gguf_root: Where GGUF model folders are generated; None skips GGUFs
+        adapters: Receives LoRA adapter folders as {adapter_id: path}. They are
+            never models: a model's settings apply one on top of its weights.
 
     Returns:
         Dictionary mapping model_id to DiscoveredModel
     """
+    if adapters is None:
+        adapters = {}
     access_error = model_directory_access_error(model_dir)
     if access_error is not None:
         if "not readable" in access_error:
@@ -1622,12 +2109,13 @@ def discover_models(model_dir: Path) -> dict[str, DiscoveredModel]:
     for subdir in _iter_readable_entries(model_dir, "model directory"):
         if not _is_readable_dir(subdir, "model entry") or subdir.name.startswith("."):
             continue
+        if gguf_root is not None and subdir.resolve() == gguf_root.resolve():
+            continue
 
         if _is_adapter_dir(subdir):
-            logger.info(
-                f"Skipping LoRA adapter: {subdir.name} "
-                "(oMLX does not support LoRA/PEFT adapters)"
-            )
+            _register_adapter(adapters, subdir, subdir.name)
+        elif _register_gguf_folder(models, subdir, gguf_root):
+            pass
         elif _is_model_dir(subdir):
             # Level 1: direct model folder
             _register_model(models, subdir, subdir.name)
@@ -1635,7 +2123,19 @@ def discover_models(model_dir: Path) -> dict[str, DiscoveredModel]:
             # HF Hub cache entry: models--Org--Name/snapshots/<hash>/
             hf_resolved = _resolve_hf_cache_entry(subdir)
             if hf_resolved is not None:
-                if _is_hf_cache_mlx_compatible(
+                if _is_adapter_dir(hf_resolved.snapshot_path):
+                    _register_adapter(
+                        adapters, hf_resolved.snapshot_path, hf_resolved.model_id
+                    )
+                elif _register_gguf_folder(
+                    models,
+                    hf_resolved.snapshot_path,
+                    gguf_root,
+                    source_type="hf_cache",
+                    source_repo_id=hf_resolved.source_repo_id,
+                ) or _skip_splash_package(hf_resolved.snapshot_path):
+                    pass
+                elif _is_hf_cache_mlx_compatible(
                     hf_resolved.snapshot_path,
                     hf_resolved.source_repo_id,
                 ):
@@ -1648,6 +2148,9 @@ def discover_models(model_dir: Path) -> dict[str, DiscoveredModel]:
                     )
                 continue
 
+            if _skip_splash_package(subdir):
+                continue
+
             # Level 2: organization folder — scan children
             has_children = False
             for child in _iter_readable_entries(subdir, "model group"):
@@ -1657,10 +2160,12 @@ def discover_models(model_dir: Path) -> dict[str, DiscoveredModel]:
                 ):
                     continue
                 if _is_adapter_dir(child):
-                    logger.info(
-                        f"Skipping LoRA adapter: {child.name} "
-                        "(oMLX does not support LoRA/PEFT adapters)"
-                    )
+                    has_children = True
+                    _register_adapter(adapters, child, child.name)
+                elif _register_gguf_folder(models, child, gguf_root):
+                    has_children = True
+                elif _skip_splash_package(child):
+                    has_children = True
                 elif _is_model_dir(child):
                     has_children = True
                     _register_model(models, child, child.name)
@@ -1674,7 +2179,9 @@ def discover_models(model_dir: Path) -> dict[str, DiscoveredModel]:
     # Fallback: if no models found and the directory itself is a model, register it.
     # This supports pointing directly at a single model folder, e.g.:
     #   /Models/Qwen3.5-9B-MLX-4bit/  (contains config.json and weight files)
-    if not models and _is_model_dir(model_dir):
+    if _register_gguf_folder(models, model_dir, gguf_root):
+        pass
+    elif not models and _is_model_dir(model_dir):
         _register_model(models, model_dir, model_dir.name)
 
     return models
@@ -1682,6 +2189,8 @@ def discover_models(model_dir: Path) -> dict[str, DiscoveredModel]:
 
 def discover_models_from_dirs(
     model_dirs: list[Path],
+    gguf_root: Path | None = None,
+    adapters: dict[str, str] | None = None,
 ) -> dict[str, DiscoveredModel]:
     """
     Scan multiple model directories and merge results.
@@ -1691,6 +2200,7 @@ def discover_models_from_dirs(
 
     Args:
         model_dirs: List of paths to directories containing model subdirectories
+        adapters: Receives LoRA adapter folders, earlier directory first
 
     Returns:
         Dictionary mapping model_id to DiscoveredModel
@@ -1704,7 +2214,7 @@ def discover_models_from_dirs(
             continue
 
         try:
-            discovered = discover_models(model_dir)
+            discovered = discover_models(model_dir, gguf_root, adapters)
         except ValueError as e:
             logger.warning(f"Skipping directory {model_dir}: {e}")
             continue
