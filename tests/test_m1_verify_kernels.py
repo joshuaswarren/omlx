@@ -37,19 +37,21 @@ def _quantized(k, n, bits, group_size, dtype, seed=0):
 
 
 @pytest.mark.parametrize(
-    "bits,rows,group_size,dtype",
+    "bits,rows,group_size,dtype,n",
     [
-        (4, 2, 64, mx.float16),
-        (4, 3, 128, mx.bfloat16),
-        (4, 4, 64, mx.bfloat16),
-        (5, 2, 128, mx.float16),
-        (5, 3, 64, mx.bfloat16),
-        (6, 3, 64, mx.float16),
-        (8, 4, 128, mx.bfloat16),
+        (3, 2, 64, mx.float16, 4096),
+        (3, 3, 128, mx.bfloat16, 4096),
+        (4, 2, 64, mx.float16, 1024),
+        (4, 3, 128, mx.bfloat16, 1024),
+        (4, 4, 64, mx.bfloat16, 1024),
+        (5, 2, 128, mx.float16, 1024),
+        (5, 3, 64, mx.bfloat16, 1024),
+        (6, 3, 64, mx.float16, 1024),
+        (8, 4, 128, mx.bfloat16, 1024),
     ],
 )
-def test_qmv_matches_fp32_reference(qmv_only, bits, rows, group_size, dtype):
-    K, N = 2048, 1024
+def test_qmv_matches_fp32_reference(qmv_only, bits, rows, group_size, dtype, n):
+    K, N = 2048, n
     w, scales, biases = _quantized(K, N, bits, group_size, dtype)
     x = mx.random.normal((rows, K)).astype(dtype)
     assert m1_verify_qmv.eligible(rows, K, N, bits, group_size, dtype)
@@ -80,8 +82,13 @@ def test_row_and_shape_gating(qmv_only):
     assert m1_verify_qmv.eligible(4, 2048, 1024, 8, 64, f16)
     assert not m1_verify_qmv.eligible(2, 2048, 1024, 6, 64, f16)
     assert not m1_verify_qmv.eligible(5, 2048, 1024, 8, 64, f16)
+    assert m1_verify_qmv.eligible(2, 2048, 4096, 3, 64, f16)
+    assert m1_verify_qmv.eligible(3, 2048, 4096, 3, 64, f16)
+    assert not m1_verify_qmv.eligible(4, 2048, 4096, 3, 64, f16)
+    # 3-bit pays only on wide projections
+    assert not m1_verify_qmv.eligible(2, 2048, 2048, 3, 64, f16)
     # unsupported bit width, small N, K off the lane block, fp32 rows
-    assert not m1_verify_qmv.eligible(2, 2048, 1024, 3, 64, f16)
+    assert not m1_verify_qmv.eligible(2, 2048, 1024, 2, 64, f16)
     assert not m1_verify_qmv.eligible(2, 2048, 512, 4, 64, f16)
     assert not m1_verify_qmv.eligible(2, 2048 + 64, 1024, 4, 64, f16)
     assert not m1_verify_qmv.eligible(2, 2048, 1024, 4, 64, mx.float32)

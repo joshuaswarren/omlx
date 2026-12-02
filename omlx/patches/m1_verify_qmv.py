@@ -38,15 +38,17 @@ from functools import cache
 
 logger = logging.getLogger(__name__)
 
-_MIN_ROWS = {4: 2, 5: 2, 6: 3, 8: 3}
-_MAX_ROWS = {4: 4, 5: 3, 6: 4, 8: 4}
+_MIN_ROWS = {3: 2, 4: 2, 5: 2, 6: 3, 8: 3}
+_MAX_ROWS = {3: 3, 4: 4, 5: 3, 6: 4, 8: 4}
 MAX_ROWS = max(_MAX_ROWS.values())
 # Invariant: VPT x bits is a whole number of 32-bit words.
-_VPT = {4: 16, 5: 32, 6: 16, 8: 16}
+_VPT = {3: 32, 4: 16, 5: 32, 6: 16, 8: 16}
 _SUPPORTED_BITS = frozenset(_VPT)
 # Tiny projections (GDN a/b heads, k/v of the draft) stay on stock qmv: the
-# per-launch overhead of a custom kernel outweighs the GPU win there.
+# per-launch overhead of a custom kernel outweighs the GPU win there. 3-bit
+# lanes unpack 32 weights each, so it only pays on wide projections.
 _MIN_N = 1024
+_MIN_N_3BIT = 4096
 
 
 @cache
@@ -56,7 +58,7 @@ def enabled() -> bool:
     on = get_apple_gpu_generation() == 13
     if on:
         logger.info(
-            "M1 verify qmv enabled (4-bit rows 2..4, 5-bit rows 2..3, 6/8-bit rows 3..4)"
+            "M1 verify qmv enabled (3/5-bit rows 2..3, 4-bit rows 2..4, 6/8-bit rows 3..4)"
         )
     return on
 
@@ -75,16 +77,16 @@ def eligible(M: int, K: int, N: int, bits: int, group_size: int, dtype) -> bool:
         and int(group_size) % vpt == 0
         and int(K) % (vpt * 32) == 0
         and int(N) % 16 == 0
-        and int(N) >= _MIN_N
+        and int(N) >= (_MIN_N_3BIT if bits == 3 else _MIN_N)
     )
 
 
 def geometry(M: int, bits: int, N: int) -> tuple[int, int]:
     """(output columns per simdgroup, simdgroups per threadgroup).
 
-    5-bit lanes hold 32 unpacked weights per column, so they own fewer
+    3/5-bit lanes hold 32 unpacked weights per column, so they own fewer
     columns to stay out of register spills."""
-    return (2, 2) if bits == 5 else (4, 2)
+    return (2, 2) if bits in (3, 5) else (4, 2)
 
 
 def _unpack_source(bits: int, vpt: int) -> str:
