@@ -22,6 +22,7 @@ from unittest.mock import patch
 import pytest
 
 from omlx.cache.paged_ssd_cache import (
+    GDNCheckpointMetadata,
     PagedSSDBlockMetadata,
     PagedSSDCacheIndex,
     PagedSSDCacheManager,
@@ -32,6 +33,7 @@ from omlx.cache.paged_ssd_cache import (
     _restore_tensor_from_bytes,
     _signature_turboquant_bits,
     _write_safetensors_no_mx,
+    numerics_revision_for_model,
     parse_size,
 )
 
@@ -58,6 +60,67 @@ def cyclic_gc_disabled():
         gc.collect()
         if was_enabled:
             gc.enable()
+
+
+@pytest.mark.parametrize("older_write_fails", [False, True])
+@pytest.mark.parametrize("mode", ["ssd", "hot_write_through", "hot_write_back"])
+def test_superseded_ssd_write_preserves_replacement(
+    tmp_path, monkeypatch, mode, older_write_fails
+):
+    mx = pytest.importorskip("mlx.core")
+    from omlx.cache import paged_ssd_cache
+
+    monkeypatch.setattr(paged_ssd_cache, "_PENDING_WRITE_PUT_TIMEOUT_SECONDS", 0.05)
+    block_hash = b"replacement_test"
+    started, release = threading.Event(), threading.Event()
+    write_safetensors = paged_ssd_cache._write_safetensors_no_mx
+
+    def hold_first_write(path, tensors_raw, metadata):
+        if metadata["block_hash"] == block_hash.hex() and not started.is_set():
+            started.set()
+            assert release.wait(5)
+            if older_write_fails:
+                raise OSError(errno.EIO, "simulated write failure")
+        return write_safetensors(path, tensors_raw, metadata)
+
+    monkeypatch.setattr(paged_ssd_cache, "_write_safetensors_no_mx", hold_first_write)
+    manager = PagedSSDCacheManager(
+        cache_dir=tmp_path,
+        max_size_bytes=100 * 1024**2,
+        expected_block_size_tokens=2048,
+        expected_kv_bytes_per_token=10**12,  # One queue slot.
+        hot_cache_max_bytes=0 if mode == "ssd" else 1024**2,
+    )
+
+    def save(key, value, write_back=False):
+        kv = mx.full((1, 2, 16, 16), value)
+        assert manager.save_block(
+            key,
+            [(kv, kv)],
+            token_count=16,
+            layer_cache_types=["KVCache"],
+            hot_cache_write_back=write_back,
+        )
+
+    try:
+        save(block_hash, 1.0)
+        assert started.wait(5)
+        save(b"fill_write_queue", 0.0)
+        manager.forget_block(block_hash)
+        save(block_hash, 2.0, write_back=mode == "hot_write_back")
+        release.set()
+        assert manager.wait_for_pending_writes(5)
+    finally:
+        release.set()
+        manager.close()
+
+    reopened = PagedSSDCacheManager(cache_dir=tmp_path, max_size_bytes=100 * 1024**2)
+    try:
+        restored = reopened.load_block(block_hash)
+        assert restored is not None
+        assert mx.all(restored[0][0] == 2.0).item()
+    finally:
+        reopened.close()
 
 
 class TestParseSize:
@@ -539,7 +602,7 @@ class TestPagedSSDCacheManager:
 
         assert manager.forget_block(block_hash) is True
         assert not manager._index.contains(block_hash)
-        assert manager._incompatible_index.contains(block_hash)
+        assert manager._directory_index.contains(block_hash)
         assert manager._tracked_ssd_size() == metadata.file_size
 
     def test_clear(self, tmp_path: Path):
@@ -637,6 +700,22 @@ class TestPagedSSDCacheManager:
         # First hex char of hash determines subdirectory
         assert file_path.parent.name == "a"
         assert file_path.suffix == ".safetensors"
+
+    def test_warm_files_reads_each_file_and_skips_missing_ones(self, tmp_path: Path):
+        block = tmp_path / "block.safetensors"
+        block.write_bytes(b"x" * 5000)
+        files = [(tmp_path / "evicted.safetensors", 10), (block, 5000)]
+
+        stop = threading.Event()
+        assert PagedSSDCacheManager.warm_files(files, stop, chunk_bytes=1024) == (
+            1,
+            5000,
+        )
+        stop.set()
+        assert PagedSSDCacheManager.warm_files(files, stop, chunk_bytes=1024) == (
+            0,
+            1024,
+        )
 
     def test_enforce_size_limit(self, tmp_path: Path):
         """Test enforcing size limit."""
@@ -762,6 +841,139 @@ class TestPagedSSDCacheManagerWithMLX:
             assert keys.shape == (1, 8, 64, 64)
             assert values.shape == (1, 8, 64, 64)
 
+    @pytest.mark.parametrize(
+        "original_layers",
+        [
+            pytest.param(0, id="new"),
+            pytest.param(1, id="incompatible"),
+            pytest.param(2, id="clean"),
+        ],
+    )
+    def test_close_persists_current_hot_cache_payload(
+        self, tmp_path: Path, mock_mlx, original_layers
+    ):
+        mx = mock_mlx
+        block_hash = b"\x41" * 32
+
+        def make_manager(layers, hot_cache_bytes):
+            return PagedSSDCacheManager(
+                cache_dir=tmp_path / "ssd_cache",
+                max_size_bytes=1024**2,
+                hot_cache_max_bytes=hot_cache_bytes,
+                expected_model_name="test-model",
+                expected_num_layers=layers,
+                expected_block_size=2,
+                expected_layer_cache_types=["KVCache"] * layers,
+            )
+
+        def save(manager, layers):
+            return manager.save_block(
+                block_hash,
+                [(mx.ones((1, 1, 2, 1)), mx.ones((1, 1, 2, 1))) for _ in range(layers)],
+                token_count=2,
+                model_name="test-model",
+                layer_cache_types=["KVCache"] * layers,
+            )
+
+        if original_layers:
+            original = make_manager(original_layers, 0)
+            try:
+                assert save(original, original_layers)
+            finally:
+                original.close()
+
+        manager = make_manager(2, 1024**2)
+        try:
+            if original_layers == 2:
+                assert manager.load_block(block_hash) is not None
+                assert not manager._hot_cache_get(block_hash)["dirty"]
+            else:
+                assert not manager.has_block(block_hash)
+                assert save(manager, 2)
+                assert manager._hot_cache_get(block_hash)["dirty"]
+        finally:
+            with patch.object(
+                manager, "_enqueue_ssd_write", wraps=manager._enqueue_ssd_write
+            ) as enqueue:
+                manager.close()
+        if original_layers == 2:
+            enqueue.assert_not_called()
+
+        reopened = make_manager(2, 1024**2)
+        try:
+            restored = reopened.load_block(block_hash)
+            assert restored is not None
+            assert len(restored) == 2
+            for keys, values in restored:
+                assert mx.array_equal(keys, mx.ones((1, 1, 2, 1))).item()
+                assert mx.array_equal(values, mx.ones((1, 1, 2, 1))).item()
+        finally:
+            reopened.close()
+
+    def test_save_block_persists_tail_metadata_and_reindexes(
+        self, tmp_path: Path, mock_mlx
+    ):
+        """Tail blocks keep their parent and marker across a rescan."""
+        import hashlib
+        import time as time_mod
+
+        from omlx.cache.paged_ssd_cache import PagedSSDBlockMetadata
+
+        mx = mock_mlx
+        manager = PagedSSDCacheManager(
+            cache_dir=tmp_path / "ssd_cache",
+            max_size_bytes=1024**3,
+        )
+        parent_hash = hashlib.sha256(b"parent").digest()
+        tail_hash = hashlib.sha256(b"tail").digest()
+        full_hash = hashlib.sha256(b"full").digest()
+        try:
+            assert manager.save_block(
+                block_hash=tail_hash,
+                cache_data=[(mx.zeros((1, 2, 3, 8)), mx.zeros((1, 2, 3, 8)))],
+                token_count=3,
+                model_name="test-model",
+                layer_cache_types=["KVCache"],
+                parent_hash=parent_hash,
+                tail_terminal=True,
+            )
+            assert manager.save_block(
+                block_hash=full_hash,
+                cache_data=[(mx.zeros((1, 2, 4, 8)), mx.zeros((1, 2, 4, 8)))],
+                token_count=4,
+                model_name="test-model",
+                layer_cache_types=["KVCache"],
+                parent_hash=parent_hash,
+            )
+            for _ in range(50):
+                with manager._pending_write_hashes_lock:
+                    if not manager._pending_write_hashes:
+                        break
+                time_mod.sleep(0.1)
+        finally:
+            manager.close()
+
+        reopened = PagedSSDCacheManager(
+            cache_dir=tmp_path / "ssd_cache",
+            max_size_bytes=1024**3,
+        )
+        try:
+            meta = reopened.get_block_metadata(tail_hash)
+            assert meta is not None
+            assert meta.parent_hash == parent_hash
+            assert meta.tail_terminal is True
+            assert meta.token_count == 3
+            full_meta = reopened.get_block_metadata(full_hash)
+            assert full_meta.parent_hash == parent_hash
+            assert full_meta.tail_terminal is False
+            assert reopened.iter_tail_blocks() == [(parent_hash, tail_hash, 3)]
+
+            round_trip = PagedSSDBlockMetadata.from_dict(meta.to_dict())
+            assert round_trip.parent_hash == parent_hash
+            assert round_trip.tail_terminal is True
+        finally:
+            reopened.close()
+
     def test_load_block_with_metadata(self, tmp_path: Path, mock_mlx):
         """Test loading block with metadata."""
         mx = mock_mlx
@@ -856,6 +1068,50 @@ class TestPagedSSDCacheManagerWithMLX:
         assert metadata.token_count == 32
         assert metadata.num_layers == 1
         assert metadata.model_name == "test-model"
+
+    def test_prefetch_candidates_list_ssd_blocks_up_to_the_first_unknown(
+        self, tmp_path: Path, mock_mlx
+    ):
+        mx = mock_mlx
+        manager = PagedSSDCacheManager(
+            cache_dir=tmp_path / "ssd_cache", max_size_bytes=1024**3
+        )
+        hashes = [b"prefetch_block_1", b"prefetch_block_2"]
+        for block_hash in hashes:
+            manager.save_block(
+                block_hash=block_hash,
+                cache_data=[(mx.zeros((1, 2, 16, 8)), mx.zeros((1, 2, 16, 8)))],
+                token_count=16,
+                model_name="test-model",
+            )
+        assert manager.wait_for_pending_writes(10.0)
+        expected = [
+            (meta.file_path, meta.file_size)
+            for meta in map(manager.get_block_metadata, hashes)
+        ]
+
+        assert manager.prefetch_candidates(hashes + [b"unknown", hashes[0]]) == expected
+        manager.close()
+
+    def test_prefetch_candidates_skip_hot_cache_blocks(self, tmp_path: Path, mock_mlx):
+        mx = mock_mlx
+        manager = PagedSSDCacheManager(
+            cache_dir=tmp_path / "ssd_cache",
+            max_size_bytes=1024**3,
+            hot_cache_max_bytes=64 * 1024**2,
+            hot_cache_write_through=True,
+        )
+        manager.save_block(
+            block_hash=b"prefetch_hot_block",
+            cache_data=[(mx.zeros((1, 2, 16, 8)), mx.zeros((1, 2, 16, 8)))],
+            token_count=16,
+            model_name="test-model",
+        )
+        assert manager.wait_for_pending_writes(10.0)
+        assert manager.get_block_metadata(b"prefetch_hot_block") is not None
+
+        assert manager.prefetch_candidates([b"prefetch_hot_block"]) == []
+        manager.close()
 
     def test_save_existing_block_touches(self, tmp_path: Path, mock_mlx):
         """Test saving existing block just touches (updates LRU)."""
@@ -1262,6 +1518,62 @@ class TestPagedSSDCacheManagerWithMLX:
         assert scan_lines, "scan completion log not emitted"
         assert "skipped_incompatible=3 blocks" in scan_lines[-1]
 
+    def test_model_stats_count_old_layout_blocks_and_sidecars(
+        self, tmp_path: Path, mock_mlx
+    ):
+        """#4911: a model row counts every file the SSD budget charges to it."""
+        mx = mock_mlx
+        cache_dir = tmp_path / "ssd_cache"
+
+        def write(i, model_name, block_size):
+            path = self._write_versioned_fixture_block(
+                cache_dir,
+                mx,
+                bytes([0x90 + i]) + b"\x00" * 31,
+                num_layers=1,
+                model_name=model_name,
+                block_size=block_size,
+            )
+            return path.stat().st_size
+
+        current = sum(write(i, "model-a", 256) for i in range(2))
+        old_layout = sum(write(2 + i, "model-a", 2048) for i in range(3))
+        other_model = write(5, "model-b", 256)
+
+        manager = PagedSSDCacheManager(
+            cache_dir=cache_dir,
+            max_size_bytes=1024**3,
+            expected_model_name="model-a",
+            expected_num_layers=1,
+            expected_block_size=256,
+        )
+        try:
+            manager._gdn_sidecar_index.add(
+                GDNCheckpointMetadata(
+                    source_block_hash=b"\x01" * 32,
+                    cache_signature_digest="digest",
+                    file_path=tmp_path / "sidecar",
+                    file_size=300,
+                    token_count=0,
+                    model_name="model-a",
+                    block_size=256,
+                    created_at=0.0,
+                    last_access=0.0,
+                )
+            )
+
+            stats = manager.get_stats_for_model("model-a")
+
+            assert stats.num_files == 6
+            assert stats.total_size_bytes == current + old_layout + 300
+
+            # #5063: the dashboard header also counts unloaded models' blocks.
+            tracked = manager.get_tracked_files()
+            assert len(tracked) == 7
+            assert sum(tracked.values()) == current + old_layout + other_model + 300
+        finally:
+            manager.close()
+
     def test_model_switch_enforces_shared_ssd_limit_on_new_save(
         self, tmp_path: Path, mock_mlx
     ):
@@ -1290,7 +1602,7 @@ class TestPagedSSDCacheManagerWithMLX:
         try:
             assert not manager.has_block(old_hash)
             assert old_path.exists()
-            assert manager._incompatible_index.total_size == old_size
+            assert manager._directory_index.total_size == old_size
 
             new_hash = b"\x81" + b"\x00" * 31
             cache_data = [(mx.zeros((1, 8, 32, 64)), mx.zeros((1, 8, 32, 64)))]
@@ -1305,7 +1617,7 @@ class TestPagedSSDCacheManagerWithMLX:
 
             assert manager.has_block(new_hash)
             assert not old_path.exists()
-            assert manager._incompatible_index.total_size == 0
+            assert not manager._directory_index.contains(old_hash)
             assert manager._tracked_ssd_size() <= max_size
         finally:
             manager.close()
@@ -1754,6 +2066,88 @@ class TestAsyncWriteAndTimeoutLoad:
             release_writer.set()
             manager.close()
 
+    def test_bounded_pending_writes_waits_for_the_writer(self, tmp_path, mx):
+        """A bounded store serializes no further block while the queue is full."""
+        manager = PagedSSDCacheManager(
+            cache_dir=tmp_path / "bounded_pending",
+            max_size_bytes=100 * 1024**2,
+        )
+        release_writer = threading.Event()
+        write_block_file = manager._write_block_file
+
+        def blocked_write(*args, **kwargs):
+            assert release_writer.wait(timeout=5)
+            return write_block_file(*args, **kwargs)
+
+        manager._write_block_file = blocked_write
+        cache_data = [(mx.zeros((1, 4, 16, 32)), mx.ones((1, 4, 16, 32)))]
+        second_saved = threading.Event()
+
+        def save(block_hash):
+            return manager.save_block(
+                block_hash=block_hash,
+                cache_data=cache_data,
+                token_count=16,
+                model_name="test-model",
+                layer_cache_types=["KVCache"],
+                layer_meta_states=[(16,)],
+            )
+
+        def save_second():
+            save(b"bounded_second")
+            second_saved.set()
+
+        try:
+            with manager.bounded_pending_writes(1):
+                assert save(b"bounded_first")
+                thread = threading.Thread(target=save_second)
+                thread.start()
+                assert not second_saved.wait(timeout=0.2)
+                release_writer.set()
+                assert second_saved.wait(timeout=5)
+                thread.join(timeout=5)
+        finally:
+            release_writer.set()
+            manager.close()
+
+    def test_staged_write_stays_out_of_hot_cache_bytes(self, tmp_path, mx):
+        """With the hot cache off, queued writes never count as hot bytes."""
+        manager = PagedSSDCacheManager(
+            cache_dir=tmp_path / "staged_bytes",
+            max_size_bytes=100 * 1024**2,
+            hot_cache_max_bytes=0,
+        )
+        release_writer = threading.Event()
+        write_block_file = manager._write_block_file
+
+        def blocked_write(*args, **kwargs):
+            assert release_writer.wait(timeout=5)
+            return write_block_file(*args, **kwargs)
+
+        manager._write_block_file = blocked_write
+        try:
+            for i in range(3):
+                assert manager.save_block(
+                    block_hash=f"staged_bytes_{i}".encode(),
+                    cache_data=[(mx.zeros((1, 4, 16, 32)), mx.ones((1, 4, 16, 32)))],
+                    token_count=16,
+                    model_name="test-model",
+                    layer_cache_types=["KVCache"],
+                )
+            assert manager.get_stats().hot_cache_size_bytes == 0
+
+            release_writer.set()
+            deadline = time.monotonic() + 5
+            while time.monotonic() < deadline:
+                with manager._pending_write_hashes_lock:
+                    if not manager._pending_write_hashes:
+                        break
+                time.sleep(0.01)
+            assert manager._hot_cache_total_bytes == 0
+        finally:
+            release_writer.set()
+            manager.close()
+
     def test_load_error_returns_none(self, ssd_cache, mx):
         """Verify that a corrupted file returns None and cleans up index."""
         block_hash = b"error_test_hash_1234"
@@ -1783,6 +2177,38 @@ class TestAsyncWriteAndTimeoutLoad:
 
         # Block should be removed from index (corrupted entry cleanup)
         assert not ssd_cache.has_block(block_hash)
+
+    @pytest.mark.parametrize(
+        "method, expected",
+        [("load_block", None), ("load_block_with_metadata", (None, None))],
+    )
+    @pytest.mark.parametrize("unlink_fails", [False, True])
+    def test_corrupt_block_cleanup_logging(
+        self, ssd_cache, mx, caplog, method, expected, unlink_fails
+    ):
+        block_hash = b"corrupt_cleanup"
+        file_path = ssd_cache._cache_dir / "corrupted.safetensors"
+        file_path.write_bytes(b"corrupted")
+        ssd_cache._index.add(
+            PagedSSDBlockMetadata(block_hash, file_path, 9, 1, 0, 0, 1)
+        )
+        original_unlink = Path.unlink
+
+        def unlink(path, *args, **kwargs):
+            if unlink_fails and path == file_path:
+                raise OSError("unlink denied")
+            return original_unlink(path, *args, **kwargs)
+
+        with patch.object(Path, "unlink", unlink):
+            assert getattr(ssd_cache, method)(block_hash) == expected
+
+        assert not ssd_cache.has_block(block_hash)
+        assert file_path.exists() == unlink_fails
+        warnings = [r for r in caplog.records if r.levelno == logging.WARNING]
+        assert len(warnings) == int(unlink_fails)
+        if unlink_fails:
+            assert str(file_path) in warnings[0].getMessage()
+            assert "unlink denied" in warnings[0].getMessage()
 
     def test_load_no_executor_deadlock(self, ssd_cache, mx):
         """Regression test: _load_executor must not exist (prevents deadlock)."""
@@ -2309,7 +2735,7 @@ class TestEffectiveMaxSize:
 
         # Simulate: cache currently has 10GB, disk free is 90GB
         # So disk_available = 10GB + 90GB = 100GB
-        manager._index._total_size = 10 * 1024**3
+        manager._directory_index._total_size = 10 * 1024**3
 
         mock_usage = self._make_disk_usage(
             total=500 * 1024**3, used=410 * 1024**3, free=90 * 1024**3
@@ -2321,6 +2747,34 @@ class TestEffectiveMaxSize:
         # effective = min(110GB, 99GB) = 99GB
         expected = int(100 * 1024**3 * 0.99)
         assert effective == expected
+
+    def test_auto_budget_does_not_count_unwritten_reservations(self, tmp_path):
+        manager = PagedSSDCacheManager(
+            cache_dir=tmp_path / "cache", max_size_bytes=1000, auto_size=True
+        )
+        try:
+            block_hash = b"pending"
+            manager._index.add(
+                PagedSSDBlockMetadata(
+                    block_hash=block_hash,
+                    file_path=tmp_path / "pending.safetensors",
+                    file_size=100,
+                    token_count=256,
+                    created_at=0,
+                    last_access=0,
+                    num_layers=1,
+                )
+            )
+            manager._pending_write_hashes.add(block_hash)
+            manager._disk_usage_cache = None
+            with patch(
+                "shutil.disk_usage", return_value=self._make_disk_usage(1000, 700, 300)
+            ):
+                assert manager.max_size == 150
+        finally:
+            manager._index.remove(block_hash)
+            manager._pending_write_hashes.clear()
+            manager.close()
 
     def test_effective_max_size_oserror_fallback(self, tmp_path: Path):
         """When disk_usage fails, fall back to configured max."""
@@ -2334,31 +2788,32 @@ class TestEffectiveMaxSize:
 
         assert effective == 50 * 1024**3
 
-    def test_effective_max_size_cache_30s(self, tmp_path: Path):
-        """disk_usage result is cached for 30 seconds."""
+    @pytest.mark.parametrize("auto_size,expected_gib", [(True, 250), (False, 495)])
+    def test_effective_max_size_cache_30s(self, tmp_path, auto_size, expected_gib):
         manager = PagedSSDCacheManager(
             cache_dir=tmp_path / "ssd_cache",
-            max_size_bytes=100 * 1024**3,
+            max_size_bytes=1000 * 1024**3,
+            auto_size=auto_size,
         )
-
-        mock_usage = self._make_disk_usage(
-            total=1000 * 1024**3, used=500 * 1024**3, free=500 * 1024**3
-        )
-        with patch("shutil.disk_usage", return_value=mock_usage) as mock_du:
-            # First call — should invoke disk_usage
-            manager._get_effective_max_size()
-            assert mock_du.call_count == 1
-
-            # Second call within 30s — should use cache
-            manager._get_effective_max_size()
-            assert mock_du.call_count == 1
-
-            # Expire cache by rewinding timestamp
-            manager._disk_usage_cache_time -= 31.0
-
-            # Third call — should invoke disk_usage again
-            manager._get_effective_max_size()
-            assert mock_du.call_count == 2
+        try:
+            manager._disk_usage_cache = None
+            mock_usage = self._make_disk_usage(
+                1000 * 1024**3, 500 * 1024**3, 500 * 1024**3
+            )
+            with patch("shutil.disk_usage", return_value=mock_usage) as mock_du:
+                assert manager.max_size == expected_gib * 1024**3
+                manager._directory_index._total_size = 100 * 1024**3
+                assert manager.max_size == expected_gib * 1024**3
+                assert mock_du.call_count == 1
+                manager._disk_usage_cache_time -= 31
+                mock_du.return_value = self._make_disk_usage(
+                    1000 * 1024**3, 600 * 1024**3, 400 * 1024**3
+                )
+                assert manager.max_size == expected_gib * 1024**3
+                assert mock_du.call_count == 2
+        finally:
+            manager._directory_index._total_size = 0
+            manager.close()
 
     def test_utilization_never_exceeds_1(self, tmp_path: Path):
         """Utilization should never exceed 1.0 with effective max size."""
@@ -2369,7 +2824,7 @@ class TestEffectiveMaxSize:
 
         # Simulate: cache has 50GB, but disk only has 10GB free
         # So disk_available = 50GB + 10GB = 60GB, disk_limit = ~59.4GB
-        manager._index._total_size = 50 * 1024**3
+        manager._directory_index._total_size = 50 * 1024**3
 
         mock_usage = self._make_disk_usage(
             total=200 * 1024**3, used=190 * 1024**3, free=10 * 1024**3
@@ -2388,8 +2843,7 @@ class TestEffectiveMaxSize:
             cache_dir=tmp_path / "ssd_cache",
             max_size_bytes=100 * 1024**3,
         )
-        manager._index._total_size = 50 * 1024**3
-        manager._incompatible_index._total_size = 10 * 1024**3
+        manager._directory_index._total_size = 60 * 1024**3
 
         mock_usage = self._make_disk_usage(
             total=200 * 1024**3,
@@ -2457,6 +2911,30 @@ class TestEffectiveMaxSize:
 
         assert effective == 50 * 1024**3
         assert "Failed to check disk usage" in caplog.text
+
+    def test_hot_cache_only_missing_dir_no_warning(
+        self, tmp_path: Path, caplog
+    ):
+        """Hot-cache-only mode skips directory init, so the SSD dir legitimately
+        does not exist; disk-usage polling must not warn or even query it
+        (regression: repeated "Failed to check disk usage" warnings for the
+        deepseek_v41_ced_v1 subdirectory under hot_cache_only)."""
+        missing_dir = tmp_path / "deepseek_v41_ced_v1"
+        manager = PagedSSDCacheManager(
+            cache_dir=missing_dir,
+            max_size_bytes=200 * 1024**3,
+            hot_cache_max_bytes=1024**2,
+            hot_cache_only=True,
+        )
+        assert not missing_dir.exists()
+        with (
+            patch("shutil.disk_usage") as disk_usage,
+            caplog.at_level(logging.WARNING),
+        ):
+            effective = manager._get_effective_max_size()
+        disk_usage.assert_not_called()
+        assert effective == 200 * 1024**3
+        assert "Failed to check disk usage" not in caplog.text
 
     def test_disk_pressure_warning(self, tmp_path: Path, caplog):
         """Warn when effective max drops below 10% of configured max."""
@@ -4019,6 +4497,8 @@ class TestLayerSignatureSweep:
             tmp_path,
             expected_layer_cache_types=["ArraysCache", "KVCache"],
         )
+        # The first call also pins the numerics revision.
+        assert mgr.set_expected_layer_signature(["ArraysCache", "KVCache"]) is True
         mgr._signature_sweep_completed = True
 
         changed = mgr.set_expected_layer_signature(["SizedArraysCache", "KVCache"])
@@ -4034,6 +4514,8 @@ class TestLayerSignatureSweep:
             tmp_path,
             expected_layer_cache_types=["KVCache", "RotatingKVCache"],
         )
+        # The first call also pins the numerics revision.
+        assert mgr.set_expected_layer_signature(["KVCache", "RotatingKVCache"]) is True
         mgr._signature_sweep_completed = True
 
         changed = mgr.set_expected_layer_signature(
@@ -4182,6 +4664,101 @@ class TestLayerSignatureSweep:
         # Same call signature — already set, returns False, flag stays.
         assert mgr.adopt_layer_signature_if_unset(["ArraysCache", "KVCache"]) is False
         assert mgr._signature_sweep_completed is True
+
+
+class TestNumericsSignature:
+    """Blocks computed before a model's numerics changed must not be reused.
+
+    mlx-lm's Qwen3.5 GDN q/k norm eps changed with the 94cdcae pin, so KV and
+    GDN state saved earlier by the mlx-lm path diverge from a fresh prefill.
+    """
+
+    HYBRID = ["ArraysCache", "KVCache", "ArraysCache", "KVCache"]
+    REVISION = "gdn-qk-norm-2"
+
+    def _make_meta(self, *, block_hash: bytes, numerics: str | None):
+        now = time.time()
+        return PagedSSDBlockMetadata(
+            block_hash=block_hash,
+            file_path=Path("/tmp/never-touched.safetensors"),
+            file_size=1024,
+            token_count=2048,
+            created_at=now,
+            last_access=now,
+            num_layers=4,
+            model_name="test-model",
+            block_size=2048,
+            layer_cache_types=self.HYBRID,
+            cache_signature=_cache_compat_signature(
+                model_name="test-model",
+                num_layers=4,
+                block_size=2048,
+                layer_cache_types=self.HYBRID,
+                numerics=numerics,
+            ),
+        )
+
+    def _make_manager(self, tmp_path: Path, numerics: str | None):
+        manager = PagedSSDCacheManager(
+            cache_dir=tmp_path / "ssd_cache",
+            max_size_bytes=1 << 30,
+            expected_model_name="test-model",
+            expected_num_layers=4,
+            expected_block_size=2048,
+        )
+        manager.set_expected_layer_signature(self.HYBRID, numerics=numerics)
+        return manager
+
+    def test_revision_follows_the_live_model_modules(self):
+        nn = pytest.importorskip("mlx.nn")
+        qwen35 = pytest.importorskip("mlx_lm.models.qwen3_5")
+        args = qwen35.TextModelArgs(
+            model_type="qwen3_5",
+            hidden_size=64,
+            num_attention_heads=2,
+            num_key_value_heads=1,
+            head_dim=32,
+            rms_norm_eps=1e-6,
+            max_position_embeddings=128,
+            linear_num_value_heads=2,
+            linear_num_key_heads=1,
+            linear_key_head_dim=32,
+            linear_value_head_dim=32,
+            linear_conv_kernel_dim=4,
+        )
+
+        assert numerics_revision_for_model(qwen35.GatedDeltaNet(args)) == (
+            self.REVISION
+        )
+        assert numerics_revision_for_model(nn.Linear(4, 4)) is None
+
+    def test_sweep_drops_blocks_from_other_numerics(self, tmp_path: Path):
+        mgr = self._make_manager(tmp_path, self.REVISION)
+        mgr._index.add(self._make_meta(block_hash=b"21" * 10, numerics=None))
+        mgr._index.add(self._make_meta(block_hash=b"22" * 10, numerics=self.REVISION))
+
+        assert mgr.invalidate_stale_layer_signature() == 1
+        assert mgr._index.get(b"21" * 10) is None
+        assert mgr._index.get(b"22" * 10) is not None
+        assert mgr.signature_mismatch_reason("") is not None
+
+    def test_unaffected_models_keep_every_block(self, tmp_path: Path):
+        mgr = self._make_manager(tmp_path, None)
+        mgr._index.add(self._make_meta(block_hash=b"23" * 10, numerics=None))
+
+        assert mgr.invalidate_stale_layer_signature() == 0
+        assert mgr._index.get(b"23" * 10) is not None
+        assert "numerics" not in json.loads(mgr._expected_cache_signature())
+
+    def test_yarn_scaled_rotary_tags_the_revision(self):
+        language = pytest.importorskip("mlx_vlm.models.qwen3_5.language")
+        rotary = language.Qwen3_5RotaryEmbedding(8, mrope_section=[2, 1, 1])
+
+        base = numerics_revision_for_model(rotary)
+        rotary.attention_scaling = 1.25
+
+        # Toggling YaRN changes the revision, so the other blocks are swept.
+        assert numerics_revision_for_model(rotary) == f"{base},yarn-1.25"
 
 
 class TestTurboquantBitsSignature:
@@ -4498,3 +5075,111 @@ class TestTurboquantBitsSignature:
             assert payload["turboquant_kv_bits"] == 6.0
         finally:
             mgr.close()
+
+
+@pytest.mark.skipif(not _has_mlx(), reason="requires MLX")
+class TestManagersShareOneDirectory:
+    """Managers of different models share one SSD limit and LRU order (#5497)."""
+
+    @staticmethod
+    def _open(cache_dir: Path, model_name: str, max_size: int, **kwargs):
+        return PagedSSDCacheManager(
+            cache_dir=cache_dir,
+            max_size_bytes=max_size,
+            expected_model_name=model_name,
+            **kwargs,
+        )
+
+    @staticmethod
+    def _save(manager: PagedSSDCacheManager, block_hash: bytes) -> Path:
+        import mlx.core as mx
+
+        assert manager.save_block(
+            block_hash,
+            [(mx.zeros((1, 4, 16, 32)), mx.zeros((1, 4, 16, 32)))],
+            16,
+            model_name=manager._expected_model_name,
+            layer_cache_types=["KVCache"],
+        )
+        assert manager.wait_for_pending_writes(5.0)
+        return manager._get_file_path(block_hash)
+
+    @pytest.mark.parametrize("evict_at", ["save", "startup"])
+    def test_eviction_takes_the_coldest_block_of_any_manager(
+        self, tmp_path: Path, evict_at: str
+    ):
+        warm, cold, new = (bytes([i]) * 32 for i in (0x11, 0x12, 0x21))
+        a = self._open(tmp_path, "a", 1 << 30)
+        warm_path = self._save(a, warm)
+        cold_path = self._save(a, cold)
+        # File times do not record reads, so only the live LRU protects it.
+        assert a.load_block(warm) is not None
+        size = warm_path.stat().st_size
+
+        if evict_at == "save":
+            a._max_size = size * 5 // 2
+            b = self._open(tmp_path, "b", size * 5 // 2)
+            self._save(b, new)
+        else:
+            b = self._open(tmp_path, "b", size * 3 // 2)
+        try:
+            assert warm_path.exists() and a.has_block(warm)
+            assert not cold_path.exists() and not a.has_block(cold)
+            on_disk = sum(p.stat().st_size for p in tmp_path.glob("?/*.safetensors"))
+            assert a._tracked_ssd_size() == b._tracked_ssd_size() == on_disk
+        finally:
+            a.close()
+            b.close()
+
+    def test_auto_limit_includes_blocks_of_other_managers(self, tmp_path: Path):
+        free = 1 << 30
+        a = self._open(tmp_path, "a", 1 << 30, auto_size=True)
+        b = self._open(tmp_path, "b", 1 << 30, auto_size=True)
+        try:
+            size = self._save(b, b"\x21" * 32).stat().st_size
+            a._disk_usage_cache = None
+            usage = shutil.disk_usage(tmp_path)._replace(free=free)
+            with patch("shutil.disk_usage", return_value=usage):
+                assert a._get_effective_max_size() == (size + free) // 2
+        finally:
+            a.close()
+            b.close()
+
+    def test_failed_unlink_keeps_the_owners_block(self, tmp_path: Path):
+        a = self._open(tmp_path, "a", 1 << 30)
+        b = self._open(tmp_path, "b", 1 << 30)
+        try:
+            self._save(a, b"\x11" * 32)
+            with patch.object(Path, "unlink", side_effect=PermissionError):
+                for source_index, metadata in b._evict_tracked_until_size(0):
+                    b._unlink_evicted(metadata, source_index)
+            assert a.has_block(b"\x11" * 32)
+        finally:
+            a.close()
+            b.close()
+
+    def test_clear_drops_memory_copies_in_every_manager(self, tmp_path: Path):
+        hot = {"hot_cache_max_bytes": 1 << 30, "hot_cache_write_through": True}
+        a = self._open(tmp_path, "a", 1 << 30, **hot)
+        b = self._open(tmp_path, "b", 1 << 30, **hot)
+        try:
+            self._save(b, b"\x21" * 32)
+            a.clear()
+            b.clear()
+            assert not b.has_block(b"\x21" * 32)
+        finally:
+            a.close()
+            b.close()
+
+    def test_directory_is_rescanned_after_the_last_manager_closes(self, tmp_path: Path):
+        a = self._open(tmp_path, "a", 1 << 30)
+        b = self._open(tmp_path, "b", 1 << 30)
+        path = self._save(a, b"\x11" * 32)
+        a.close()
+        assert b._tracked_ssd_size() == path.stat().st_size
+        b.close()
+
+        path.unlink()
+        c = self._open(tmp_path, "a", 1 << 30)
+        assert c._tracked_ssd_size() == 0
+        c.close()

@@ -10,6 +10,8 @@ streaming or chat completion.
 import asyncio
 import gc
 import logging
+import time
+from collections.abc import Callable
 from typing import Any, Dict, List, Optional, Union
 
 import mlx.core as mx
@@ -17,6 +19,7 @@ import mlx.core as mx
 from ..engine_core import get_mlx_executor
 from ..models.embedding import EmbeddingOutput, MLXEmbeddingModel
 from .base import BaseNonStreamingEngine
+from .forward_fairness import ForwardFairnessGate
 
 logger = logging.getLogger(__name__)
 
@@ -48,6 +51,8 @@ class EmbeddingEngine(BaseNonStreamingEngine):
         batch_size: int | None = None,
         *,
         scheduler_config: Any | None = None,
+        audio_enabled: bool = False,
+        audio_max_seconds: float | None = None,
     ):
         """
         Initialize the embedding engine.
@@ -59,10 +64,17 @@ class EmbeddingEngine(BaseNonStreamingEngine):
             batch_size: Explicit per-forward input chunk size override.
             scheduler_config: Shared scheduler configuration. Embedding uses
                 embedding_batch_size as its per-forward input chunk size.
+            audio_enabled: Load the model's audio tower so audio items are
+                accepted (per-model embedding_audio_enabled setting).
+            audio_max_seconds: Longest audio item read before the waveform is
+                cut (per-model embedding_audio_max_seconds; None = processor
+                default).
         """
         super().__init__()
         self._model_name = model_name
         self._trust_remote_code = trust_remote_code
+        self._audio_enabled = audio_enabled
+        self._audio_max_seconds = audio_max_seconds
         if batch_size is None:
             batch_size = (
                 getattr(scheduler_config, "embedding_batch_size", 32)
@@ -71,6 +83,12 @@ class EmbeddingEngine(BaseNonStreamingEngine):
             )
         self._batch_size = max(1, int(batch_size))
         self._model: Optional[MLXEmbeddingModel] = None
+        self._fairness = ForwardFairnessGate(
+            f"embed:{model_name}:{id(self):x}", scheduler_config
+        )
+
+    def set_memory_soft_limit(self, soft_limit_bytes: int) -> None:
+        self._fairness.set_memory_soft_limit(soft_limit_bytes)
 
     @property
     def model_name(self) -> str:
@@ -81,6 +99,19 @@ class EmbeddingEngine(BaseNonStreamingEngine):
     def processor(self) -> Any:
         """Get the processor/tokenizer."""
         return self._model.processor if self._model else None
+
+    def max_input_tokens(self, max_length: int | None = None) -> int | None:
+        """Per-input token limit ``embed(max_length=...)`` applies, if loaded."""
+        return self._model.effective_max_length(max_length) if self._model else None
+
+    async def run_tokenizer(self, fn: Callable[[], Any]) -> Any:
+        """Run processor/tokenizer work on the thread embed() uses.
+
+        HF fast tokenizers switch shared truncation state on every call, so
+        tokenizer calls must not overlap a running embedding batch.
+        """
+        loop = asyncio.get_running_loop()
+        return await loop.run_in_executor(get_mlx_executor(), fn)
 
     @property
     def hidden_size(self) -> Optional[int]:
@@ -98,7 +129,10 @@ class EmbeddingEngine(BaseNonStreamingEngine):
 
         logger.info(f"Starting embedding engine: {self._model_name}")
         self._model = MLXEmbeddingModel(
-            self._model_name, trust_remote_code=self._trust_remote_code
+            self._model_name,
+            trust_remote_code=self._trust_remote_code,
+            audio_enabled=self._audio_enabled,
+            audio_max_seconds=self._audio_max_seconds,
         )
         loop = asyncio.get_running_loop()
         await loop.run_in_executor(get_mlx_executor(), self._model.load)
@@ -166,10 +200,18 @@ class EmbeddingEngine(BaseNonStreamingEngine):
             order = sorted(range(len(input_items)), key=lambda i: _input_length(input_items[i]))
             ordered_items = [input_items[i] for i in order]
 
-            for start in range(0, len(ordered_items), batch_size):
-                batch = ordered_items[start:start + batch_size]
+            fairness = self._fairness
+            index = 0
+            while index < len(ordered_items):
+                # Limit each forward while another engine is decoding.
+                cap = fairness.chunk_cap()
+                size = batch_size if cap is None else max(1, min(batch_size, cap))
+                batch = ordered_items[index:index + size]
+                index += len(batch)
 
-                def _embed_sync():
+                def _embed_sync(batch=batch):
+                    contended = fairness.wait_turn()
+                    start_ts = time.perf_counter()
                     try:
                         return model.embed(
                             inputs=batch,
@@ -179,7 +221,11 @@ class EmbeddingEngine(BaseNonStreamingEngine):
                         )
                     finally:
                         mx.synchronize()
-                        mx.clear_cache()
+                        fairness.settle(
+                            time.perf_counter() - start_ts, len(batch), contended
+                        )
+                        if fairness.should_clear_cache():
+                            mx.clear_cache()
 
                 output = await loop.run_in_executor(get_mlx_executor(), _embed_sync)
                 embeddings.extend(output.embeddings)
@@ -188,7 +234,7 @@ class EmbeddingEngine(BaseNonStreamingEngine):
                     dimensions = output.dimensions
                 self._update_activity(
                     activity_id,
-                    completed_items=min(start + len(batch), len(input_items)),
+                    completed_items=min(index, len(input_items)),
                     token_count=total_tokens,
                     dimensions=dimensions,
                 )

@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import json
 import logging
 import sys
 import types
@@ -22,11 +23,13 @@ from omlx.api.markitdown import (
     MARKITDOWN_MODEL_ID,
     MarkItDownFile,
     MarkItDownRequestError,
+    convert_attachment_to_markdown_async,
     convert_file_to_markdown,
     parse_file_part,
     preprocess_markitdown_file_parts,
     preprocess_markitdown_file_parts_async,
     quiet_pdf_parser_loggers,
+    stream_attachment_to_markdown_async,
 )
 from omlx.api.markitdown_pdf_fallback import (
     convert_pdf_with_ocr_engine,
@@ -134,13 +137,15 @@ def test_openai_models_hides_markitdown_when_not_exposed():
     assert MARKITDOWN_MODEL_ID not in ids
 
 
-def test_markitdown_chat_completion_converts_file(monkeypatch):
+@pytest.mark.parametrize("mime_type", ["application/pdf", "application/octet-stream"])
+def test_markitdown_chat_completion_converts_file(monkeypatch, mime_type):
     state = ServerState()
     state.engine_pool = _EmptyPool()
     state.global_settings = _settings_with_markitdown_model()
 
     def fake_convert(file: MarkItDownFile, **kwargs) -> str:
         assert file.filename == "sample.pdf"
+        assert file.mime_type == "application/pdf"
         return "# Converted"
 
     monkeypatch.setattr("omlx.api.markitdown.convert_file_to_markdown", fake_convert)
@@ -151,7 +156,9 @@ def test_markitdown_chat_completion_converts_file(monkeypatch):
             "/v1/chat/completions",
             json={
                 "model": MARKITDOWN_MODEL_ID,
-                "messages": [{"role": "user", "content": [_file_part()]}],
+                "messages": [
+                    {"role": "user", "content": [_file_part(mime_type=mime_type)]}
+                ],
             },
         )
 
@@ -276,6 +283,17 @@ def test_markitdown_stream_response_starts_before_conversion(monkeypatch):
         role_chunk = await iterator.__anext__()
         assert '"role":"assistant"' in role_chunk
         assert started is False
+
+        # The first frame is the chunk-mode keepalive; it must share the
+        # stream's id and model with the real chunks.
+        keepalive = json.loads(first.removeprefix("data: ").strip())
+        role = json.loads(role_chunk.removeprefix("data: ").strip())
+        assert keepalive["choices"][0]["delta"] == {
+            "role": "assistant",
+            "content": "",
+        }
+        assert keepalive["model"] == role["model"] == MARKITDOWN_MODEL_ID
+        assert keepalive["id"] == role["id"]
 
         content_chunk = await iterator.__anext__()
         assert "Converted markdown" in content_chunk
@@ -674,6 +692,51 @@ def test_openai_file_data_without_filename_infers_from_data_uri():
     assert parsed.data == b"Plain notes"
 
 
+@pytest.mark.parametrize(
+    ("filename", "expected_mime_type"),
+    [
+        ("notes.MD", "text/markdown"),
+        ("notes.txt", "text/plain"),
+        ("sample.pdf", "application/pdf"),
+        (
+            "sample.docx",
+            "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        ),
+        (
+            "sample.pptx",
+            "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+        ),
+    ],
+)
+@pytest.mark.parametrize("explicit_mime", [True, False])
+@pytest.mark.parametrize(
+    "mime_type", ["application/octet-stream", "application/x-genesis-rom"]
+)
+def test_generic_attachment_mime_uses_supported_filename(
+    filename, expected_mime_type, explicit_mime, mime_type
+):
+    part = _file_part(
+        filename=filename,
+        data=_data_uri(b"document", mime_type=mime_type),
+        mime_type=mime_type if explicit_mime else "",
+    )
+
+    parsed = parse_file_part(part, max_file_size_mb=25)
+
+    assert parsed.mime_type == expected_mime_type
+    assert parsed.filename == filename
+    assert parsed.data == b"document"
+
+
+@pytest.mark.parametrize("filename", ["sheet.xlsx", "page.html", "sample"])
+def test_generic_attachment_mime_does_not_allow_unsupported_filename(filename):
+    with pytest.raises(MarkItDownRequestError, match="not supported|Unsupported"):
+        parse_file_part(
+            _file_part(filename=filename, mime_type="application/octet-stream"),
+            max_file_size_mb=25,
+        )
+
+
 def test_file_id_is_rejected():
     with pytest.raises(MarkItDownRequestError, match="file_id"):
         parse_file_part(
@@ -900,6 +963,94 @@ def test_ocr_pdf_engine_streams_ready_prefix_in_page_order(monkeypatch):
         "### Page 2",
         "### Page 3",
     ]
+
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("empty", [False, True])
+def test_missing_ocr_model_falls_back_to_markitdown(monkeypatch, stream, empty):
+    class FakePool:
+        def resolve_model_id(self, model_id, settings_manager):
+            return model_id
+
+        def get_entry(self, model_id):
+            return None
+
+    calls = []
+
+    def fake_convert(file):
+        calls.append(file.filename)
+        return "" if empty else "Extracted PDF text"
+
+    monkeypatch.setattr(
+        "omlx.api.markitdown._convert_file_with_markitdown", fake_convert
+    )
+    settings = GlobalSettings()
+    settings.integrations.markitdown_pdf_processing_engine = "GLM-OCR-bf16"
+    file = MarkItDownFile("paper.pdf", "application/pdf", b"pdf")
+
+    async def convert():
+        kwargs = dict(global_settings=settings, engine_pool=FakePool())
+        if stream:
+            return "".join(
+                [
+                    chunk
+                    async for chunk in stream_attachment_to_markdown_async(
+                        file, **kwargs
+                    )
+                ]
+            )
+        return await convert_attachment_to_markdown_async(file, **kwargs)
+
+    if empty:
+        with pytest.raises(MarkItDownRequestError, match="Select an OCR"):
+            asyncio.run(convert())
+    else:
+        assert "Extracted PDF text" in asyncio.run(convert())
+    assert calls == ["paper.pdf"]
+    assert settings.integrations.markitdown_pdf_processing_engine == "GLM-OCR-bf16"
+
+
+@pytest.mark.parametrize("stream", [False, True])
+def test_ocr_runtime_error_does_not_fall_back(monkeypatch, stream):
+    class FakePool:
+        def resolve_model_id(self, model_id, settings_manager):
+            return model_id
+
+        def get_entry(self, model_id):
+            return types.SimpleNamespace(config_model_type="glm_ocr", engine_type="vlm")
+
+        def acquire(self, model_id):
+            raise RuntimeError("OCR loading failed")
+
+    def unexpected_fallback(file):
+        pytest.fail("An available OCR model must not fall back to MarkItDown")
+
+    monkeypatch.setattr(
+        "omlx.api.markitdown._convert_file_with_markitdown", unexpected_fallback
+    )
+    monkeypatch.setattr(
+        "omlx.api.markitdown_pdf_fallback.render_pdf_pages_to_image_data_uris",
+        lambda file: ["data:image/png;base64,test"],
+    )
+    settings = GlobalSettings()
+    settings.integrations.markitdown_pdf_processing_engine = "GLM-OCR-bf16"
+    file = MarkItDownFile("paper.pdf", "application/pdf", b"pdf")
+
+    async def convert():
+        kwargs = dict(
+            global_settings=settings,
+            engine_pool=FakePool(),
+            get_sampling_params=lambda *_: (0, 1, 0, 1, 0, 0, 0, 128, 0, 0),
+        )
+        if stream:
+            return [
+                chunk
+                async for chunk in stream_attachment_to_markdown_async(file, **kwargs)
+            ]
+        return await convert_attachment_to_markdown_async(file, **kwargs)
+
+    with pytest.raises(RuntimeError, match="OCR loading failed"):
+        asyncio.run(convert())
 
 
 def test_ocr_pdf_engine_rejects_non_ocr_config_model_type():

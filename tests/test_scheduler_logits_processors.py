@@ -1,45 +1,27 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Regression tests for the logits_processors call shape contract (#934).
+"""Regression tests for the logits_processors row contract (#934, #1823).
 
-mlx-lm's ``GenerationBatch._step`` does
-``for p in self.logits_processors[e]`` whenever
-``any(self.logits_processors)`` is True. If any per-row slot is ``None``
-(instead of an empty list), this raises
-``TypeError: 'NoneType' object is not iterable``.
+mlx-lm normalises every inserted row to a tuple (#1826) and reindexes rows on
+``GenerationBatch.filter`` unconditionally (#1772), so empty and None slots no
+longer crash ``GenerationBatch._step``. oMLX still pins:
 
-This crash escapes omlx's recovery path if ``CACHE_CORRUPTION_PATTERNS``
-doesn't match it, and presents to users as a request hang. See
-``vllm-mlx-patched`` commit ``8d4052b`` for the same root cause in a
-sibling project.
-
-The caller-side wrap is necessary but **not sufficient**: on a heterogeneous
-continuous-batch merge, mlx-lm's ``GenerationBatch.extend()`` re-introduces
-None slots via ``if not any(self.logits_processors): self.logits_processors =
-[None] * len(self.uids)``. Because ``any([[], []])`` is False, the empty-list
-slots written at insert time collapse back to None whenever a batch with no
-*active* processor merges with a grammar-constrained one (a plain chat request
-joining a batch that is already serving a structured ``json_schema`` request).
-The crash then fires from the merge path, not the insert path, and only
-reproduces under request concurrency.
-
-Three levels of defense:
-
-1. **Chokepoint**: ``_patched_generation_batch_step`` normalises the whole
-   list AND every per-row slot to ``[]`` before each step, covering both the
-   insert and the ``extend()`` merge origins. This is the load-bearing guard.
-2. **Caller-side**: ``omlx/scheduler.py`` always wraps ``logits_processors``
-   as a list (possibly empty), never None, at the insert call site.
+1. **Caller-side**: the insert call site passes a per-row list, which the uid
+   registry records as the row the request must run.
+2. **Row realignment**: ``_patched_generation_batch_step`` rebuilds sampler
+   and processor rows from the registry before the grammar-accept loop and
+   the original step read them by position.
 3. **Pattern matcher**: ``CACHE_CORRUPTION_PATTERNS`` includes
    ``"'NoneType' object is not iterable"`` so the scheduler recovers
    gracefully if a None slot ever sneaks through.
-
-These tests pin all three invariants.
 """
 
 from __future__ import annotations
 
+import mlx.core as mx
+import numpy as np
 import pytest
 
+import omlx.scheduler as scheduler
 from omlx.exceptions import CACHE_CORRUPTION_PATTERNS, is_cache_corruption_error
 
 
@@ -73,68 +55,6 @@ class TestLogitsProcessorsCallShape:
         )
 
 
-class TestChokepointNormalisation:
-    """Pin the load-bearing guard: per-row None slots are normalised to []
-    before the original step runs, covering the extend() merge origin."""
-
-    def test_patched_step_normalises_none_row_slots(self, monkeypatch):
-        """A None per-row slot (as extend() produces it) must be normalised
-        to [] at the chokepoint, before the wrapped mlx-lm step is called.
-
-        Fails before the fix: the raw None slot reaches the wrapped step (or
-        crashes omlx's own grammar-accept loop). Passes after: the slot is [].
-        No model required — the rope branch is skipped without ``_uses_mrope``
-        and the grammar branch is skipped without GrammarConstraintProcessor.
-        """
-        import omlx.scheduler as scheduler
-
-        captured = {}
-
-        def fake_original_step(self):
-            captured["logits_processors"] = list(self.logits_processors)
-            return "stepped"
-
-        monkeypatch.setattr(
-            scheduler, "_original_generation_batch_step", fake_original_step
-        )
-
-        def identity_processor(token_context, logits):
-            return logits
-
-        class FakeModel:
-            pass
-
-        class FakeBatch:
-            model = FakeModel()
-            uids = [0, 1]
-            # Row 0 has a real processor; row 1 is the None slot extend() leaves.
-            logits_processors = [[identity_processor], None]
-            _next_tokens = None
-
-        batch = FakeBatch()
-        result = scheduler._patched_generation_batch_step(batch)
-
-        assert result == "stepped"
-        # The wrapped step must never see a None slot.
-        assert captured["logits_processors"][1] == []
-        assert all(slot is not None for slot in batch.logits_processors)
-
-    def test_scheduler_source_normalises_per_row_slots(self):
-        """Source-level guard against silent removal of the per-row
-        normalisation. Cheap; runs without a model in CI."""
-        from pathlib import Path
-
-        scheduler_src = (
-            Path(__file__).resolve().parents[1] / "omlx" / "scheduler.py"
-        ).read_text()
-        assert "procs if procs is not None else []" in scheduler_src, (
-            "scheduler.py must normalise every per-row logits_processors slot "
-            "to [] at the _patched_generation_batch_step chokepoint, because "
-            "GenerationBatch.extend() re-introduces None slots on a "
-            "heterogeneous merge. See #934 / #1747."
-        )
-
-
 class _RecordingMatcher:
     """xgrammar.GrammarMatcher stand-in with an explicit allow-set."""
 
@@ -148,6 +68,9 @@ class _RecordingMatcher:
         self.accepted.append(token_id)
         return True
 
+    def rollback(self, count):
+        del self.accepted[len(self.accepted) - count :]
+
     def is_terminated(self):
         return False
 
@@ -158,7 +81,6 @@ def _bare_grammar_processor(*, pending, allowed=None, vocab_size=64):
     ``__init__`` is the only part of the class that imports xgrammar, and CI
     does not install it (``.github/workflows/ci.yml`` installs ``.[mcp]``
     only), so the row-advance tests fill the instance state directly.
-    Mirrors the ``__class__.__new__`` idiom of ``_bare_generation_batch``.
     """
     import numpy as np
 
@@ -170,7 +92,80 @@ def _bare_grammar_processor(*, pending, allowed=None, vocab_size=64):
     proc._bitmask = np.full((1, (vocab_size + 31) // 32), -1, dtype=np.int32)
     proc._terminated = False
     proc._pending = pending
+    proc._base = None
+    proc._committed = 0
+    proc._speculative = []
     return proc
+
+
+class DfaMatcher:
+    stop_token_ids = (0,)
+
+    def __init__(self, transitions, terminal=()):
+        self._transitions = transitions
+        self._terminal = terminal
+        self._path = [0]
+
+    def accept_token(self, token_id):
+        state = self._transitions.get(self._path[-1], {}).get(token_id)
+        if state is None:
+            return False
+        self._path.append(state)
+        return True
+
+    def rollback(self, count):
+        if count >= len(self._path):
+            raise ValueError("rollback beyond the accepted tokens")
+        del self._path[len(self._path) - count :]
+
+    def is_terminated(self):
+        return self._path[-1] in self._terminal
+
+    def is_completed(self):
+        return 0 in self._transitions.get(self._path[-1], {})
+
+    def fill_next_token_bitmask(self, bitmask):
+        words = bitmask.view(np.uint32)
+        words[:] = 0
+        for token_id in self._transitions.get(self._path[-1], {}):
+            words[0, token_id // 32] |= np.uint32(1 << token_id % 32)
+
+
+def _apply_bitmask(bitmask, logits, vocab_size):
+    words = np.array(bitmask).view(np.uint32)[0]
+    allowed = ((words[:, None] >> np.arange(32, dtype=np.uint32)) & 1).reshape(-1)
+    return mx.where(mx.array(allowed[:vocab_size] == 1), logits, -mx.inf)
+
+
+def dfa_processor(transitions, terminal=(), vocab_size=64):
+    proc = _bare_grammar_processor(pending=False, vocab_size=vocab_size)
+    proc._matcher = DfaMatcher(transitions, terminal)
+    proc._apply_mask = _apply_bitmask
+    return proc
+
+
+def forced_dfa(tokens):
+    return {i: {token: i + 1} for i, token in enumerate(tokens)}
+
+
+def branchy_dfa(length=12):
+    transitions = {0: {3: ("p", 1)}}
+    for i in range(1, length - 1):
+        transitions[("p", i)] = {3 + i: ("p", i + 1), 4 + i: ("f", i + 1)}
+        transitions[("f", i + 1)] = {62: ("p", i + 2)}
+    transitions[("p", length - 1)] = {2 + length: ("p", length)}
+    return transitions
+
+
+class Unreadable:
+    def __init__(self, size):
+        self.size = size
+
+    def __len__(self):
+        return self.size
+
+    def __getitem__(self, key):
+        raise AssertionError("token history was read")
 
 
 def _grammar_batch(logits_processors, next_tokens):
@@ -181,6 +176,10 @@ def _grammar_batch(logits_processors, next_tokens):
         model=object(),
         uids=list(range(len(logits_processors))),
         logits_processors=logits_processors,
+        _token_context=[
+            SimpleNamespace(tokens=mx.array([], dtype=mx.int32))
+            for _ in logits_processors
+        ],
         _next_tokens=next_tokens,
     )
 
@@ -208,6 +207,82 @@ class TestGrammarRowAdvance:
 
         assert proc._matcher.accepted == [7]
         assert proc.pending is False
+
+    def test_committed_history_is_not_read(self):
+        proc = _bare_grammar_processor(pending=True)
+        batch = _grammar_batch([[proc]], mx.array([7], dtype=mx.uint32))
+        batch._token_context[0].tokens = Unreadable(4)
+        proc.sync(Unreadable(4))
+
+        for expected in ([7], [7, 7]):
+            batch._token_context[0].tokens = Unreadable(4 + len(expected) - 1)
+            scheduler._omlx_advance_grammar_rows(batch)
+            proc._pending = True
+            assert proc._matcher.accepted == expected
+
+    def test_matcher_ahead_of_the_committed_history_is_rewound(self):
+        proc = _bare_grammar_processor(pending=True)
+        proc.sync(mx.array([1, 2], dtype=mx.int32))
+        proc.sync(mx.array([1, 2, 5, 6], dtype=mx.int32))
+        assert proc._matcher.accepted == [5, 6]
+
+        batch = _grammar_batch([[proc]], mx.array([7], dtype=mx.uint32))
+        batch._token_context[0].tokens = mx.array([1, 2, 5], dtype=mx.int32)
+        scheduler._omlx_advance_grammar_rows(batch)
+
+        assert proc._matcher.accepted == [5, 7]
+
+    def test_verify_rows_are_masked_from_their_own_prefix(self):
+        proc = dfa_processor({0: {10: 1}, 1: {11: 2, 12: 3}, 2: {13: 4}, 3: {14: 4}})
+        logits = mx.zeros((64,))
+
+        def allowed(prefix):
+            row = np.array(proc(mx.array(prefix), logits))
+            return {i for i in range(64) if row[i] != -np.inf}
+
+        assert allowed([7]) == {10}
+        assert allowed([7, 10]) == {11, 12}
+        assert allowed([7, 10, 11]) == {13}
+        assert allowed([7, 10, 12]) == {14}
+        assert allowed([7, 10]) == {11, 12}
+
+    def test_committed_stop_token_ends_history_reads(self):
+        proc = dfa_processor({0: {10: 1}, 1: {0: 2}}, terminal=(2,))
+        proc.sync(mx.array([7], dtype=mx.int32))
+        proc.accept_token(10)
+        proc.accept_token(0)
+        assert proc._terminated
+
+        logits = mx.zeros((64,))
+        assert proc(Unreadable(9), logits) is logits
+        proc.sync(Unreadable(12))
+
+    def test_matcher_stops_at_a_token_the_grammar_rejects(self):
+        proc = dfa_processor({0: {10: 1}, 1: {11: 2}, 2: {12: 3}})
+        logits = mx.zeros((64,))
+
+        def allowed(prefix):
+            row = np.array(proc(mx.array(prefix), logits))
+            return {i for i in range(64) if row[i] != -np.inf}
+
+        allowed([7])
+        assert allowed([7, 10, 99, 11]) == {11}
+        assert allowed([7, 10, 11]) == {12}
+
+    def test_speculative_stop_token_is_rolled_back(self):
+        proc = dfa_processor({0: {10: 1}, 1: {0: 2, 11: 3}}, terminal=(2,))
+        logits = mx.zeros((64,))
+
+        def allowed(prefix):
+            row = np.array(proc(mx.array(prefix), logits))
+            return {i for i in range(64) if row[i] != -np.inf}
+
+        assert allowed([7]) == {10}
+        assert allowed([7, 10]) == {0, 11}
+        allowed([7, 10, 0])
+        assert proc._terminated
+        assert allowed([7, 10, 11]) == set()
+        assert not proc._terminated
 
     def test_priming_step_does_not_accept_the_prompt_token(self):
         """``GenerationBatch.__init__`` steps once with the prompt's last
@@ -324,149 +399,6 @@ class TestGrammarRowAdvance:
         )
 
 
-def _bare_generation_batch(uid, logits_processors):
-    """Build a GenerationBatch via __new__ with plain-list state.
-
-    ``filter()`` and ``extend()`` never touch the model, so a bare instance
-    is enough to exercise the real mlx-lm bookkeeping without loading
-    weights. Mirrors the ``__class__.__new__`` idiom of
-    ``_patched_ppb_split`` in omlx/scheduler.py.
-    """
-    from mlx_lm.generate import GenerationBatch
-
-    batch = GenerationBatch.__new__(GenerationBatch)
-    batch.uids = [uid]
-    batch.prompt_cache = []
-    batch.tokens = [[1, 2, 3]]
-    batch.samplers = [lambda x: x]
-    batch.fallback_sampler = lambda x: x
-    batch.logits_processors = logits_processors
-    batch.state_machines = [object()]
-    batch.max_tokens = [4]
-    batch._current_tokens = None
-    batch._current_logprobs = []
-    batch._next_tokens = None
-    batch._next_logprobs = [object()]
-    batch._token_context = [object()]
-    batch._num_tokens = [0]
-    batch._matcher_states = [object()]
-    return batch
-
-
-class TestFilterStaleProcessorAlignment:
-    """Pin the GenerationBatch.filter alignment patch.
-
-    mlx-lm's ``GenerationBatch.filter`` reindexes ``logits_processors`` only
-    when ``any(self.logits_processors)`` is True; there is no else branch
-    (the prompt-batch class has one: ``[[]] * len(keep)``). After a request
-    with no per-request processors finishes — every slot ``[]``, the shape
-    omlx inserts — removal shrinks ``uids`` but leaves the stale processor
-    list behind. The next request's row then ``extend()``s in BEHIND its own
-    index: row 0 reads the leftover empty slot and its real processor
-    (thinking budget, grammar constraint) is silently never applied. The
-    misalignment self-heals when the affected request finishes (the orphan
-    makes ``any()`` True again), so the symptom is an intermittently ignored
-    thinking_budget / grammar that depends on request order.
-
-    ``_patched_generation_batch_filter`` resets the list to one empty slot
-    per surviving row whenever the original guard would have skipped the
-    reindex.
-    """
-
-    def test_filter_resets_stale_list_when_all_slots_inert(self):
-        """filter(keep=[]) on an all-empty-slot batch must empty the list.
-
-        Fails before the fix: ``logits_processors`` stays ``[[]]`` while
-        ``uids`` becomes ``[]``. Passes after: both are empty.
-        """
-        import omlx.scheduler  # noqa: F401  (installs the filter patch)
-
-        batch = _bare_generation_batch(uid=0, logits_processors=[[]])
-        batch.filter([])
-
-        assert batch.uids == []
-        assert batch.logits_processors == []
-
-    def test_processor_lands_on_its_own_row_after_remove_then_extend(self):
-        """End-to-end shape of the live reproduction (#1825 follow-up).
-
-        Request A (no processors) finishes and is removed; request B (with a
-        thinking-budget-style processor) joins via extend(). B's processor
-        must sit at B's row index. Fails before the fix with
-        ``logits_processors == [[], [processor]]`` against ``uids == [1]`` —
-        row 0 reads the stale empty slot and the processor is never called.
-        """
-        import omlx.scheduler  # noqa: F401  (installs the filter patch)
-
-        def budget_processor(tokens, logits):
-            return logits
-
-        survivor = _bare_generation_batch(uid=0, logits_processors=[[]])
-        survivor.filter([])  # request A removed; batch now empty
-
-        joiner = _bare_generation_batch(uid=1, logits_processors=[[budget_processor]])
-        survivor.extend(joiner)  # request B joins the long-lived batch
-
-        assert survivor.uids == [1]
-        assert len(survivor.logits_processors) == len(survivor.uids)
-        assert survivor.logits_processors[0] == [budget_processor]
-
-    def test_filter_preserves_active_processor_reindex(self):
-        """When any slot is active the original reindex path runs; the patch
-        must not clobber its (correct) result."""
-        import omlx.scheduler  # noqa: F401  (installs the filter patch)
-
-        def grammar_processor(tokens, logits):
-            return logits
-
-        batch = _bare_generation_batch(uid=0, logits_processors=None)
-        batch.uids = [0, 1]
-        batch.tokens = [[1], [2]]
-        batch.samplers = [lambda x: x, lambda x: x]
-        batch.logits_processors = [[], [grammar_processor]]
-        batch.state_machines = [object(), object()]
-        batch.max_tokens = [4, 4]
-        batch._next_logprobs = [object(), object()]
-        batch._token_context = [object(), object()]
-        batch._num_tokens = [0, 0]
-        batch._matcher_states = [object(), object()]
-        import mlx.core as mx
-
-        batch._next_tokens = mx.array([1, 2])
-        batch.filter([1])
-
-        assert batch.uids == [1]
-        assert batch.logits_processors == [[grammar_processor]]
-
-    def test_filter_normalises_none_list(self):
-        """A None logits_processors list must not crash the original filter
-        (``any(None)`` raises TypeError) and must come out aligned."""
-        import omlx.scheduler  # noqa: F401  (installs the filter patch)
-
-        batch = _bare_generation_batch(uid=0, logits_processors=None)
-        batch.filter([])
-
-        assert batch.logits_processors == []
-
-    def test_scheduler_source_installs_filter_patch(self):
-        """Source-level guard against silent removal of the patch
-        installation. Cheap; runs without a model in CI."""
-        from pathlib import Path
-
-        scheduler_src = (
-            Path(__file__).resolve().parents[1] / "omlx" / "scheduler.py"
-        ).read_text()
-        assert (
-            "GenerationBatch.filter = _patched_generation_batch_filter" in scheduler_src
-        ), (
-            "scheduler.py must install _patched_generation_batch_filter on "
-            "GenerationBatch.filter: mlx-lm's filter leaves a stale "
-            "logits_processors list behind when every slot is empty, which "
-            "silently drops the next request's processors after a "
-            "remove-then-extend."
-        )
-
-
 class TestCorruptionPatternRecovery:
     """Pin the recovery contract: 'not iterable' is a known corruption."""
 
@@ -483,121 +415,6 @@ class TestCorruptionPatternRecovery:
         (e.g., when re-raised with formatting)."""
         err = TypeError("in GenerationBatch._step: 'NoneType' object is not iterable")
         assert is_cache_corruption_error(err) is True
-
-
-@pytest.mark.integration
-class TestHeterogeneousMergeReproduction:
-    """End-to-end reproduction against real mlx-lm. Integration-gated.
-
-    Run with::
-
-        VLLM_MLX_INTEGRATION=1 pytest tests/test_scheduler_logits_processors.py -v -m integration
-
-    Skipped by default because it instantiates a real (small) model.
-    """
-
-    @pytest.fixture
-    def small_model(self):
-        import os
-
-        if os.environ.get("VLLM_MLX_INTEGRATION") != "1":
-            pytest.skip("set VLLM_MLX_INTEGRATION=1 to run this test")
-
-        try:
-            from mlx_lm import load
-        except ImportError:
-            pytest.skip("mlx_lm not installed")
-
-        # Tiny model — downloads on first run.
-        return load("mlx-community/Qwen3-0.6B-8bit")
-
-    def test_none_slot_per_row_raises_typeerror(self, small_model):
-        """Negative test: confirm mlx-lm does crash on None per-row slot.
-
-        If this test stops failing in a future mlx-lm version (e.g.,
-        because they harden the loop with ``or []``), it's safe to
-        relax our caller-side guard. Until then, the guard is required.
-        """
-        import mlx.core as mx
-        from mlx_lm.generate import BatchGenerator
-
-        model, tokenizer = small_model
-        bg = BatchGenerator(model, max_tokens=4)
-
-        # Mix: row 0 has a real processor, row 1 has None.
-        def identity_processor(token_context, logits):
-            return logits
-
-        tok_a = tokenizer.encode("Hi ", add_special_tokens=False)
-        tok_b = tokenizer.encode("There ", add_special_tokens=False)
-
-        bg.insert([tok_a], logits_processors=[[identity_processor]])
-        bg.insert([tok_b], logits_processors=[None])  # ← the bad slot
-
-        with pytest.raises(TypeError, match="not iterable"):
-            # Drain a few generation steps to trigger _step's loop.
-            for _ in range(8):
-                bg.next_generated()
-
-        bg.close()
-
-    def test_empty_list_slot_per_row_succeeds(self, small_model):
-        """Positive test: empty list slot is the fix shape, must work."""
-        from mlx_lm.generate import BatchGenerator
-
-        model, tokenizer = small_model
-        bg = BatchGenerator(model, max_tokens=4)
-
-        def identity_processor(token_context, logits):
-            return logits
-
-        tok_a = tokenizer.encode("Hi ", add_special_tokens=False)
-        tok_b = tokenizer.encode("There ", add_special_tokens=False)
-
-        bg.insert([tok_a], logits_processors=[[identity_processor]])
-        bg.insert([tok_b], logits_processors=[[]])  # ← the fix shape
-
-        # Should not raise.
-        for _ in range(8):
-            bg.next_generated()
-
-        bg.close()
-
-    def test_extend_renones_empty_slots_but_chokepoint_survives(self, small_model):
-        """The actual gap: extend() turns insert-time [] slots back into None.
-
-        Importing ``omlx.scheduler`` installs ``_patched_generation_batch_step``
-        on ``GenerationBatch._step``. With the per-row normalisation in place,
-        a grammar batch merged with a no-active-processor batch (the empty-list
-        shape #1747 ships) must decode without raising, even though extend()
-        re-None-ifies the empty slots. Drop the chokepoint normalisation and
-        this test raises ``TypeError: 'NoneType' object is not iterable``.
-        """
-        from mlx_lm.generate import BatchGenerator
-
-        import omlx.scheduler  # noqa: F401  (installs the _step chokepoint patch)
-
-        model, tokenizer = small_model
-        bg = BatchGenerator(model, max_tokens=6)
-
-        def identity_processor(token_context, logits):
-            return logits
-
-        tok_a = tokenizer.encode("Hi ", add_special_tokens=False)
-        tok_b = tokenizer.encode("There ", add_special_tokens=False)
-
-        # Start a grammar-constrained row decoding, then join a plain row
-        # carrying the empty-list "fix shape" — the join routes through
-        # GenerationBatch.extend(), which collapses [] back to None.
-        bg.insert([tok_a], logits_processors=[[identity_processor]])
-        bg.next_generated()
-        bg.insert([tok_b], logits_processors=[[]])
-
-        # Must not raise with the chokepoint normalisation in place.
-        for _ in range(8):
-            bg.next_generated()
-
-        bg.close()
 
 
 class TestRowRealignment:
@@ -1033,6 +850,46 @@ class TestRowRealignment:
             if "Realigned generation-batch row state" in record.getMessage()
         ]
         assert realign_levels == [logging.WARNING, logging.DEBUG]
+
+    def test_tuple_row_matching_registry_list_is_not_drift(self, monkeypatch, caplog):
+        """mlx-lm stores each row as a tuple; the registry keeps a list."""
+        import logging
+        from collections import OrderedDict
+
+        import omlx.scheduler as scheduler
+
+        monkeypatch.setattr(scheduler, "_uid_row_registry", OrderedDict())
+        monkeypatch.setattr(scheduler, "_uid_row_drift_last_warning", float("-inf"))
+        monkeypatch.setattr(
+            scheduler, "_original_generation_batch_step", lambda self: "stepped"
+        )
+
+        def penalty_processor(token_context, logits):
+            return logits
+
+        class FakeModel:
+            pass
+
+        class FakeBatch:
+            pass
+
+        sampler = object()
+        batch = FakeBatch()
+        batch.model = FakeModel()
+        batch.uids = [1]
+        batch.logits_processors = [(penalty_processor,)]
+        batch.samplers = [sampler]
+        batch._next_tokens = None
+        scheduler._register_uid_rows(batch.model, [1], [sampler], [[penalty_processor]])
+
+        with caplog.at_level(logging.DEBUG, logger=scheduler.logger.name):
+            scheduler._patched_generation_batch_step(batch)
+
+        assert not [
+            record
+            for record in caplog.records
+            if "Realigned generation-batch row state" in record.getMessage()
+        ]
 
 
 class TestRegistryCleanupPaths:

@@ -1,7 +1,7 @@
 // PR 14 — Throughput Bench screen.
 //
 // Mirrors the "Throughput Bench" tab from the HTML admin panel
-// (omlx/admin/templates/dashboard/_bench.html + dashboard.js benchmark
+// (apps/omlx-web/omlx_web/templates/dashboard/_bench.html + dashboard.js benchmark
 // section). Wires the /api/bench/* endpoints onto a stack of sections:
 //
 //   Header          — title + one-line description, matches the rest of
@@ -21,11 +21,11 @@
 //   Error banner    — red banner if the most recent call failed or the
 //                     server reported a terminal error.
 //
-//   Single Request  — table-style rows: Test, TTFT, TPOT, pp TPS, tg TPS,
+//   Single Request  — table-style rows: Test, TTFT, TPOT, PP TPS, TG TPS,
 //                     E2E, Throughput, Peak Mem. Only when there is at
 //                     least one single-result row.
 //
-//   Batch Results   — Batch, tg TPS, pp TPS, avg TTFT, E2E, Speedup.
+//   Batch Results   — Batch, TG TPS, PP TPS, avg TTFT, E2E, Speedup.
 //                     Adds a synthetic "1×" baseline row derived from the
 //                     first single-request row whose pp == 1024.
 //
@@ -68,7 +68,13 @@ struct ThroughputBenchScreen: View {
                 promptLengths: $vm.promptLengths,
                 genLength: $vm.genLength,
                 batchSizes: $vm.batchSizes,
+                forceLmEngine: $vm.forceLmEngine,
+                externalEnabled: $vm.externalEnabled,
+                externalBaseUrl: $vm.externalBaseUrl,
+                externalApiKey: $vm.externalApiKey,
+                externalModel: $vm.externalModel,
                 running: vm.running,
+                queued: vm.queuedAhead != nil,
                 canRun: vm.canRun,
                 pendingFlags: vm.pendingFeatureFlags,
                 onRun: { vm.runBenchmark(client: services.client) },
@@ -79,6 +85,8 @@ struct ThroughputBenchScreen: View {
                 LiveProgressCard(
                     resultCount: vm.singleResults.count + vm.batchResults.count
                 )
+            } else if let ahead = vm.queuedAhead {
+                QueuedCard(ahead: ahead)
             }
 
             MessageBanner(error: vm.lastError)
@@ -125,11 +133,11 @@ private struct DeviceChip: View {
                 .font(.system(size: 10.5))
                 .foregroundStyle(theme.textTertiary)
             Text(label)
-                .font(.omlxText(11))
+                .font(.omlxText(DesignTokens.FontSize.subheadline))
                 .foregroundStyle(theme.textSecondary)
             Spacer(minLength: 0)
         }
-        .padding(.horizontal, 18)
+        .padding(.horizontal, 14)
         .padding(.top, 2)
         .padding(.bottom, 8)
     }
@@ -166,12 +174,19 @@ private struct ConfigurationSection: View {
     @Binding var promptLengths: Set<Int>
     @Binding var genLength: String
     @Binding var batchSizes: Set<Int>
+    @Binding var forceLmEngine: Bool
+    @Binding var externalEnabled: Bool
+    @Binding var externalBaseUrl: String
+    @Binding var externalApiKey: String
+    @Binding var externalModel: String
     let running: Bool
+    let queued: Bool
     let canRun: Bool
     let pendingFlags: [String]
     let onRun: () -> Void
     let onCancel: () -> Void
 
+    @State private var advancedOpen = false
     @Environment(\.omlxTheme) private var theme
 
     var body: some View {
@@ -197,9 +212,13 @@ private struct ConfigurationSection: View {
                                  comment: "Sublabel under the Throughput Bench model picker")) {
                 Popup(
                     selection: $selectedModelId,
-                    width: 320,
+                    width: .controlWide,
                     options: modelOptions
                 )
+                .disabled(running || externalEnabled)
+            }
+            if !externalEnabled {
+                GPUPowerBenchNotice(model: models.first { $0.id == selectedModelId })
             }
 
             Row(label: String(localized: "bench.throughput.row.context.label",
@@ -210,7 +229,7 @@ private struct ConfigurationSection: View {
                                  comment: "Sublabel under the Throughput Bench context picker")) {
                 Popup(
                     selection: $contextProfile,
-                    width: 220,
+                    width: .controlMedium,
                     options: BenchmarkContextProfile.allCases.map {
                         PopupOption(value: $0, label: $0.localizedLabel)
                     }
@@ -232,7 +251,6 @@ private struct ConfigurationSection: View {
                                      defaultValue: "Full · 2,048",
                                      comment: "Full 2048-token ANE benchmark warm-up option")),
                 ])
-                .frame(width: 260)
                 .disabled(running)
             }
 
@@ -242,24 +260,22 @@ private struct ConfigurationSection: View {
                 sublabel: String(localized: "bench.throughput.row.ane_alignment.sub",
                                  defaultValue: "Add one prompt token so PP4097 produces exactly 4,096 prefill rows. Aligned results remain local.",
                                  comment: "Explanation of the ANE-aligned throughput benchmark option")) {
-                Toggle("", isOn: $alignPromptToAne)
-                    .labelsHidden()
-                    .toggleStyle(.switch)
+                RowSwitch(isOn: $alignPromptToAne)
                     .disabled(running)
             }
 
-            FreeRow {
-                ChipRow(
-                    title: String(localized: "bench.throughput.row.context_lengths.title",
-                                  defaultValue: "Context lengths",
-                                  comment: "Inline title above the prompt-length chip row"),
-                    sublabel: String(localized: "bench.throughput.row.context_lengths.sub",
-                                     defaultValue: "Prompt tokens to feed for each single-request trial",
-                                     comment: "Sublabel under the prompt-length chip row"),
+            Row(label: String(localized: "bench.throughput.row.context_lengths.title",
+                              defaultValue: "Context lengths",
+                              comment: "Inline title above the prompt-length chip row"),
+                sublabel: String(localized: "bench.throughput.row.context_lengths.sub",
+                                 defaultValue: "Prompt tokens to feed for each single-request trial",
+                                 comment: "Sublabel under the prompt-length chip row")) {
+                ChipGroup(
                     options: Self.promptLengthOptions,
                     selection: $promptLengths,
                     format: Self.formatPromptLength
                 )
+                .disabled(running)
             }
 
             Row(label: String(localized: "bench.throughput.row.gen_length.label",
@@ -272,28 +288,80 @@ private struct ConfigurationSection: View {
                     text: $genLength,
                     placeholder: "128",
                     mono: true,
-                    width: 110
+                    width: .controlCompact
                 )
             }
 
-            FreeRow {
-                ChipRow(
-                    title: String(localized: "bench.throughput.row.batch_sizes.title",
-                                  defaultValue: "Batch sizes",
-                                  comment: "Inline title above the batch-size chip row"),
-                    sublabel: String(localized: "bench.throughput.row.batch_sizes.sub",
-                                     defaultValue: "Concurrent requests per batch in the continuous-batching phase",
-                                     comment: "Sublabel under the batch-size chip row"),
+            Row(label: String(localized: "bench.throughput.row.batch_sizes.title",
+                              defaultValue: "Batch sizes",
+                              comment: "Inline title above the batch-size chip row"),
+                sublabel: String(localized: "bench.throughput.row.batch_sizes.sub",
+                                 defaultValue: "Concurrent requests per batch in the continuous-batching phase",
+                                 comment: "Sublabel under the batch-size chip row")) {
+                ChipGroup(
                     options: Self.batchSizeOptions,
                     selection: $batchSizes,
                     format: { "\($0)" }
                 )
+                .disabled(running)
+            }
+
+            FreeRow {
+                DisclosureGroup(isExpanded: $advancedOpen) {
+                    VStack(spacing: 0) {
+                        Row(label: String(localized: "bench.throughput.advanced.force_lm",
+                                          defaultValue: "Force mlx-lm engine",
+                                          comment: "Throughput benchmark option to force the LM engine"),
+                            sublabel: String(localized: "bench.throughput.advanced.force_lm_hint",
+                                             defaultValue: "Use mlx-lm for this benchmark. VLM MTP drafters are ignored, so results measure the LM-only baseline.",
+                                             comment: "Explanation of the force mlx-lm benchmark option")) {
+                            RowSwitch(isOn: $forceLmEngine)
+                                .disabled(externalEnabled)
+                        }
+                        Row(label: String(localized: "bench.throughput.advanced.external",
+                                          defaultValue: "Use external OpenAI-compatible endpoint",
+                                          comment: "Throughput benchmark option to target an external API"),
+                            sublabel: String(localized: "bench.throughput.advanced.external_hint",
+                                             defaultValue: "Benchmark a remote model. The endpoint must support streamed token usage. Results stay local.",
+                                             comment: "Requirements and upload behavior for external throughput benchmarks"),
+                            isLast: !externalEnabled) {
+                            RowSwitch(isOn: $externalEnabled)
+                        }
+                        if externalEnabled {
+                            Row(label: String(localized: "bench.throughput.advanced.base_url",
+                                              defaultValue: "Base URL",
+                                              comment: "External benchmark API base URL field label")) {
+                                TextInput(text: $externalBaseUrl, placeholder: "https://api.openai.com/v1",
+                                          width: .controlWide)
+                            }
+                            Row(label: String(localized: "bench.throughput.advanced.api_key",
+                                              defaultValue: "API key",
+                                              comment: "External benchmark API key field label")) {
+                                TextInput(text: $externalApiKey, isSecure: true, width: .controlWide)
+                            }
+                            Row(label: String(localized: "bench.throughput.advanced.model",
+                                              defaultValue: "Model ID",
+                                              comment: "External benchmark model identifier field label"),
+                                isLast: true) {
+                                TextInput(text: $externalModel, placeholder: "gpt-4o-mini", width: .controlWide)
+                            }
+                        }
+                    }
+                    .padding(.top, 6)
+                } label: {
+                    Text(String(localized: "bench.throughput.advanced.title",
+                                defaultValue: "Advanced options",
+                                comment: "Disclosure label for advanced throughput benchmark options"))
+                        .font(.omlxText(DesignTokens.FontSize.body, weight: .medium))
+                        .foregroundStyle(theme.text)
+                }
+                .disabled(running)
             }
 
             Row(isLast: true) {
                 HStack {
                     Spacer()
-                    if running {
+                    if running || queued {
                         Button {
                             onCancel()
                         } label: {
@@ -323,7 +391,7 @@ private struct ConfigurationSection: View {
                     Text(String(localized: "bench.throughput.config.pending_flags",
                                 defaultValue: "This run will be tagged on the leaderboard: \(pendingFlags.joined(separator: ", "))",
                                 comment: "Inline note warning that acceleration features are on; placeholder is the comma-joined feature list"))
-                        .font(.omlxText(11))
+                        .font(.omlxText(DesignTokens.FontSize.subheadline))
                         .foregroundStyle(theme.textTertiary)
                         .fixedSize(horizontal: false, vertical: true)
                         .frame(maxWidth: .infinity, alignment: .leading)
@@ -357,36 +425,24 @@ private struct ConfigurationSection: View {
     }
 }
 
-// MARK: - Chip row
+// MARK: - Chip group
 
-private struct ChipRow: View {
-    let title: String
-    let sublabel: String
+/// Multi-select strip of toggle chips, used as a `Row` trailing. Styled to
+/// echo the segmented control — quiet fill, accent when selected — but with
+/// detached segments and gaps because multiple values can be active at once.
+private struct ChipGroup: View {
     let options: [Int]
     @Binding var selection: Set<Int>
     let format: (Int) -> String
 
-    @Environment(\.omlxTheme) private var theme
-
     var body: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            VStack(alignment: .leading, spacing: 2) {
-                Text(title)
-                    .font(.omlxText(13, weight: .medium))
-                    .foregroundStyle(theme.text)
-                Text(sublabel)
-                    .font(.omlxText(11.5))
-                    .foregroundStyle(theme.textSecondary)
-            }
-            HStack(spacing: 6) {
-                ForEach(options, id: \.self) { value in
-                    Chip(
-                        label: format(value),
-                        isSelected: selection.contains(value),
-                        onTap: { toggle(value) }
-                    )
-                }
-                Spacer(minLength: 0)
+        HStack(spacing: 5) {
+            ForEach(options, id: \.self) { value in
+                Chip(
+                    label: format(value),
+                    isSelected: selection.contains(value),
+                    onTap: { toggle(value) }
+                )
             }
         }
     }
@@ -411,23 +467,45 @@ private struct Chip: View {
         Button(action: onTap) {
             Text(label)
                 .font(.omlxText(11.5, weight: .medium))
-                .foregroundStyle(isSelected ? theme.accentText : theme.textSecondary)
+                // Chips must never compress: under width pressure SwiftUI
+                // would otherwise wrap "128K" to "12/8K". The label column
+                // absorbs the squeeze instead.
+                .fixedSize()
+                .foregroundStyle(isSelected ? theme.accentText : theme.text)
                 .padding(.horizontal, 10)
                 .padding(.vertical, 4)
                 .background(
                     RoundedRectangle(cornerRadius: 6, style: .continuous)
-                        .fill(isSelected ? theme.accent : theme.controlBg)
-                        .overlay(
-                            RoundedRectangle(cornerRadius: 6, style: .continuous)
-                                .strokeBorder(
-                                    isSelected ? Color.clear : theme.inputBorder,
-                                    lineWidth: 0.5
-                                )
-                        )
+                        .fill(isSelected ? theme.accent : theme.hoverBg)
                 )
                 .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+    }
+}
+
+// MARK: - Queued
+
+private struct QueuedCard: View {
+    let ahead: Int
+
+    @Environment(\.omlxTheme) private var theme
+
+    var body: some View {
+        ListGroup {
+            FreeRow(isLast: true) {
+                HStack(spacing: 10) {
+                    Image(systemName: "hourglass")
+                        .foregroundStyle(theme.textSecondary)
+                    Text(String(localized: "bench.throughput.progress.queued",
+                                defaultValue: "Queued — \(ahead) run(s) ahead; starts automatically",
+                                comment: "Throughput Bench queue label; placeholder is the number of runs ahead"))
+                        .font(.omlxText(DesignTokens.FontSize.callout))
+                        .foregroundStyle(theme.textSecondary)
+                    Spacer(minLength: 0)
+                }
+            }
+        }
     }
 }
 
@@ -448,13 +526,13 @@ private struct LiveProgressCard: View {
                         Text(String(localized: "bench.throughput.progress.warming_up",
                                     defaultValue: "Warming up…",
                                     comment: "Throughput Bench progress label before the first result arrives"))
-                            .font(.omlxText(12))
+                            .font(.omlxText(DesignTokens.FontSize.callout))
                             .foregroundStyle(theme.textSecondary)
                     } else {
                         Text(String(localized: "bench.throughput.progress.running",
                                     defaultValue: "Running… results so far: \(resultCount)",
                                     comment: "Throughput Bench progress label with how many results have arrived; placeholder is the count"))
-                            .font(.omlxText(12))
+                            .font(.omlxText(DesignTokens.FontSize.callout))
                             .foregroundStyle(theme.textSecondary)
                     }
                     Spacer(minLength: 0)
@@ -484,10 +562,10 @@ private struct SingleResultsTable: View {
                defaultValue: "TPOT (ms)",
                comment: "Single-request results column header: time-per-output-token in ms"),
         String(localized: "bench.throughput.single.col.pp_tps",
-               defaultValue: "pp TPS",
+               defaultValue: "PP TPS",
                comment: "Single-request results column header: prompt-processing tokens-per-second"),
         String(localized: "bench.throughput.single.col.tg_tps",
-               defaultValue: "tg TPS",
+               defaultValue: "TG TPS",
                comment: "Single-request results column header: token-generation tokens-per-second"),
         String(localized: "bench.throughput.single.col.e2e",
                defaultValue: "E2E (s)",
@@ -552,7 +630,7 @@ private struct SingleResultsTable: View {
         let pp = r.pp ?? 0
         let tg = r.tg ?? 0
         return String(localized: "bench.throughput.single.test_label",
-                      defaultValue: "pp \(pp) / tg \(tg)",
+                      defaultValue: "PP \(pp) / TG \(tg)",
                       comment: "Single-request row identifier showing prompt-processing and token-generation counts; placeholders are pp and tg integer counts")
     }
 }
@@ -570,10 +648,10 @@ private struct BatchResultsTable: View {
                defaultValue: "Batch",
                comment: "Batch results column header: batch size"),
         String(localized: "bench.throughput.batch.col.tg_tps",
-               defaultValue: "tg TPS",
+               defaultValue: "TG TPS",
                comment: "Batch results column header: token-generation tokens-per-second"),
         String(localized: "bench.throughput.batch.col.pp_tps",
-               defaultValue: "pp TPS",
+               defaultValue: "PP TPS",
                comment: "Batch results column header: prompt-processing tokens-per-second"),
         String(localized: "bench.throughput.batch.col.avg_ttft",
                defaultValue: "avg TTFT (ms)",
@@ -676,7 +754,7 @@ private struct TextExportSection: View {
                         Text(String(localized: "bench.throughput.text_export.title",
                                     defaultValue: "Text export",
                                     comment: "Disclosure header for the Throughput Bench text export block"))
-                            .font(.omlxText(11, weight: .semibold))
+                            .font(.omlxText(DesignTokens.FontSize.subheadline, weight: .semibold))
                             .foregroundStyle(theme.textSecondary)
                             .textCase(.uppercase)
                             .kerning(0.6)
@@ -702,8 +780,8 @@ private struct TextExportSection: View {
                 ListGroup {
                     FreeRow(isLast: true) {
                         ScrollView(.horizontal, showsIndicators: true) {
-                            Text(text)
-                                .font(.omlxMono(11))
+                            Text(columns)
+                                .font(.omlxMono(DesignTokens.FontSize.subheadline))
                                 .foregroundStyle(theme.text)
                                 .fixedSize(horizontal: true, vertical: true)
                                 .textSelection(.enabled)
@@ -719,6 +797,25 @@ private struct TextExportSection: View {
     private func copyToPasteboard() {
         NSPasteboard.general.clearContents()
         NSPasteboard.general.setString(text, forType: .string)
+    }
+
+    /// The tab-separated text with each table padded into columns for display;
+    /// Copy keeps the tabs.
+    private var columns: String {
+        text.components(separatedBy: "\n\n").map { block in
+            let rows = block.components(separatedBy: "\n").map { $0.components(separatedBy: "\t") }
+            var widths: [Int] = []
+            for row in rows where row.count > 1 {
+                for (i, cell) in row.enumerated() {
+                    if i < widths.count { widths[i] = max(widths[i], cell.count) } else { widths.append(cell.count) }
+                }
+            }
+            return rows.map { row in
+                row.enumerated().map { i, cell in
+                    i == row.count - 1 ? cell : cell.padding(toLength: widths[i] + 2, withPad: " ", startingAt: 0)
+                }.joined()
+            }.joined(separator: "\n")
+        }.joined(separator: "\n\n")
     }
 }
 
@@ -765,7 +862,7 @@ private struct UploadSection: View {
                             Text(String(localized: "bench.throughput.upload.count_submitted",
                                         defaultValue: "\(state.results.count) submitted",
                                         comment: "Inline counter shown during community upload; placeholder is the submitted count"))
-                                .font(.omlxMono(11))
+                                .font(.omlxMono(DesignTokens.FontSize.subheadline))
                                 .foregroundStyle(theme.textTertiary)
                         }
                     }
@@ -830,9 +927,9 @@ private struct UploadRow: View {
     var body: some View {
         HStack(spacing: 10) {
             Text(String(localized: "bench.throughput.upload.row.context_length",
-                        defaultValue: "pp \(result.contextLength)",
+                        defaultValue: "PP \(result.contextLength)",
                         comment: "Per-row label showing prompt-processing context length in the upload list; placeholder is the integer length"))
-                .font(.omlxMono(12))
+                .font(.omlxMono(DesignTokens.FontSize.callout))
                 .foregroundStyle(theme.text)
                 .frame(width: 80, alignment: .leading)
 
@@ -841,7 +938,7 @@ private struct UploadRow: View {
                     .font(.system(size: 11))
                     .foregroundStyle(theme.redDot)
                 Text(err)
-                    .font(.omlxText(11))
+                    .font(.omlxText(DesignTokens.FontSize.subheadline))
                     .foregroundStyle(theme.redDot)
                     .lineLimit(1)
                     .truncationMode(.tail)
@@ -859,7 +956,7 @@ private struct UploadRow: View {
                      : String(localized: "bench.throughput.upload.row.submitted",
                               defaultValue: "Submitted",
                               comment: "Upload row label after a successful submission"))
-                    .font(.omlxText(11))
+                    .font(.omlxText(DesignTokens.FontSize.subheadline))
                     .foregroundStyle(theme.textSecondary)
                 Spacer(minLength: 0)
                 Button {
@@ -879,7 +976,7 @@ private struct UploadRow: View {
                 Text(String(localized: "bench.throughput.upload.row.no_url",
                             defaultValue: "No URL returned",
                             comment: "Upload row label when the server returned no leaderboard URL"))
-                    .font(.omlxText(11))
+                    .font(.omlxText(DesignTokens.FontSize.subheadline))
                     .foregroundStyle(theme.textTertiary)
                 Spacer(minLength: 0)
             }
@@ -902,10 +999,10 @@ private struct OwnerHashRow: View {
             Text(String(localized: "bench.throughput.upload.owner_hash.label",
                         defaultValue: "Owner hash",
                         comment: "Label next to the leaderboard owner-hash identifier"))
-                .font(.omlxText(11))
+                .font(.omlxText(DesignTokens.FontSize.subheadline))
                 .foregroundStyle(theme.textTertiary)
             Text(ownerHash)
-                .font(.omlxMono(11))
+                .font(.omlxMono(DesignTokens.FontSize.subheadline))
                 .foregroundStyle(theme.textSecondary)
                 .textSelection(.enabled)
             Spacer(minLength: 0)
@@ -917,15 +1014,14 @@ private struct OwnerHashRow: View {
             }
             .buttonStyle(.omlx(.plain, size: .small))
         }
-        .padding(.horizontal, 18)
+        .padding(.horizontal, 14)
         .padding(.top, 4)
         .padding(.bottom, 10)
     }
 }
 
-/// Kept for the external-endpoint case, which still skips. Not reachable from
-/// this screen today (BenchStartRequest has no `external` field), but the
-/// server state exists and a silent EmptyView would be worse.
+/// Shown when the server skips the community upload. Unknown reasons fall
+/// back to a generic message.
 private struct SkippedBanner: View {
     let reason: String?
 
@@ -941,10 +1037,10 @@ private struct SkippedBanner: View {
                 Text(String(localized: "bench.throughput.upload.skipped.title",
                             defaultValue: "Skipped community upload",
                             comment: "Banner heading shown when the server skipped uploading bench results"))
-                    .font(.omlxText(12, weight: .semibold))
+                    .font(.omlxText(DesignTokens.FontSize.callout, weight: .semibold))
                     .foregroundStyle(theme.text)
                 Text(body(reason: reason))
-                    .font(.omlxText(11))
+                    .font(.omlxText(DesignTokens.FontSize.subheadline))
                     .foregroundStyle(theme.textSecondary)
                     .fixedSize(horizontal: false, vertical: true)
             }
@@ -963,6 +1059,22 @@ private struct SkippedBanner: View {
             return String(localized: "bench.throughput.upload.skipped.external",
                           defaultValue: "External endpoint results are not submitted because they measure remote hardware.",
                           comment: "Skipped-upload reason when the benchmark ran against an external endpoint")
+        case "splash":
+            return String(localized: "bench.throughput.upload.skipped.splash",
+                          defaultValue: "Splash results are not submitted because they measure the Splash engine, not oMLX.",
+                          comment: "Skipped-upload reason when the benchmark ran on the Splash engine")
+        case "ane_aligned_prompt":
+            return String(localized: "bench.throughput.upload.skipped.ane_aligned_prompt",
+                          defaultValue: "ANE-aligned prompt results are not submitted because their prompt lengths do not match the standard PP buckets.",
+                          comment: "Skipped-upload reason when the benchmark used ANE-aligned prompt lengths")
+        case "custom_generation_length":
+            return String(localized: "bench.throughput.upload.skipped.custom_generation_length",
+                          defaultValue: "Results with a generation length other than 128 tokens are not submitted so they stay comparable with other submissions.",
+                          comment: "Skipped-upload reason when the benchmark used a generation length other than 128 tokens")
+        case "lora_adapter":
+            return String(localized: "bench.throughput.upload.skipped.lora_adapter",
+                          defaultValue: "Results with a LoRA adapter are not submitted because the leaderboard lists them under the base model.",
+                          comment: "Skipped-upload reason when the benchmarked model had a LoRA adapter")
         default:
             return String(localized: "bench.throughput.upload.skipped.default",
                           defaultValue: "The server skipped uploading these results.",
@@ -985,7 +1097,7 @@ private struct FeatureFlagChips: View {
                 Text(String(localized: "bench.throughput.upload.flags.title",
                             defaultValue: "Acceleration flags",
                             comment: "Heading above the acceleration-feature chips in the community upload block"))
-                    .font(.omlxText(11))
+                    .font(.omlxText(DesignTokens.FontSize.subheadline))
                     .foregroundStyle(theme.textTertiary)
                 FlowRow(spacing: 6) {
                     ForEach(flags) { flag in

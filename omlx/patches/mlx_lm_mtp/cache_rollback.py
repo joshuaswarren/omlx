@@ -7,7 +7,8 @@ Two pieces:
    snapshots ``(conv_state, ssm_state)`` after the confirmed prefix of an
    MTP draft+verify forward, then restores it when the draft is rejected.
 
-2. A verify-block undo log on ``RotatingKVCache`` / ``BatchRotatingKVCache``:
+2. A verify-block undo log on ``RotatingKVCache`` / ``BatchRotatingKVCache``
+   (the mlx-lm classes and mlx-vlm's own copies):
    a rotated rotating cache is not trimmable (the slot of the evicted token
    has been overwritten), so an MTP draft rejection could not discard the
    rejected positions exactly and phantom tokens progressively corrupted
@@ -26,6 +27,11 @@ from __future__ import annotations
 import logging
 import sys
 import threading
+
+try:
+    from mlx_vlm.models import cache as vlm_cache
+except ImportError:  # Cluster ranks can run without mlx-vlm.
+    vlm_cache = None
 
 logger = logging.getLogger(__name__)
 
@@ -60,13 +66,16 @@ def _is_decode_consistent_armed() -> bool:
         return False
 
 
-def stage_functional_rotating_update(self, keys, values) -> None:
+def stage_functional_rotating_update(
+    self, keys, values, *, decode_consistent=True
+) -> None:
     """Stage undo for a rotating-cache update that only rebinds arrays.
 
     DeepSeek's decode-consistent verify builds its physical-ring snapshots
     from the pre-update cache and then rebinds the cache to the final one.
     The old array wrappers are never mutated, so retaining their references
     is sufficient and avoids the defensive full-cache copy used for setitem.
+    Non-decode-consistent callers replay the accepted rows as one concat.
     """
     if not _is_undo_armed():
         self._mtp_undo = None
@@ -78,7 +87,7 @@ def stage_functional_rotating_update(self, keys, values) -> None:
         if hasattr(self, field)
     )
     snap = {field: getattr(self, field) for field in fields}
-    self._mtp_undo = (snap, keys, values, True)
+    self._mtp_undo = (snap, keys, values, decode_consistent)
 
 
 def _wrap_rotating(cls, fields) -> None:
@@ -178,6 +187,15 @@ def _attach_rotating_undo() -> bool:
     _wrap_rotating(RotatingKVCache, ("keys", "values", "offset", "_idx"))
     _wrap_rotating(
         BatchRotatingKVCache,
+        ("keys", "values", "offset", "_offset", "_idx", "rotated", "left_padding"),
+    )
+    if vlm_cache is None:
+        return True
+    # mlx-vlm's own rotating caches (Gemma 4 sliding layers) share the
+    # layout; their stock trim leaves rejected rows in a full window.
+    _wrap_rotating(vlm_cache.RotatingKVCache, ("keys", "values", "offset", "_idx"))
+    _wrap_rotating(
+        vlm_cache.BatchRotatingKVCache,
         ("keys", "values", "offset", "_offset", "_idx", "rotated", "left_padding"),
     )
     return True

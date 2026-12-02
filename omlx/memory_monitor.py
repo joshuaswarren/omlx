@@ -24,7 +24,16 @@ if TYPE_CHECKING:
     from omlx.cache.paged_cache import PagedCacheManager
 
 from omlx.exceptions import PrefillMemoryExceededError, describe_ceiling_binding
-from omlx.patches.deepseek_v4.indexer_dispatch import native_indexer_eligible
+from omlx.patches.deepseek_v4.indexer_dispatch import (
+    native_indexer_available,
+    native_indexer_eligible,
+)
+from omlx.patches.deepseek_v4.sparse_attention_nax import nax_sparse_attention_ready
+from omlx.patches.deepseek_v4.wsdpa_attention import wsdpa_prefill_route_active
+from omlx.patches.ernie5_5 import (
+    sparse_prefill_available as ernie55_sparse_prefill_available,
+)
+from omlx.patches.glm_moe_dsa.indexer_nax import max_rows_per_call
 from omlx.utils.hardware import format_bytes, get_max_working_set_bytes
 
 logger = logging.getLogger(__name__)
@@ -38,12 +47,65 @@ except ImportError:
     HAS_MLX_METAL = False
     mx = None
 
+try:
+    from omlx.custom_kernels.attention import fast as attention_fast
+except ImportError:
+    attention_fast = None
+
 # Mirrors MLX Metal ScaledDotProductAttention::use_fallback for the
 # generation/inference path. Full prefill and short vector kernels support
 # different head dimensions; unsupported cases fall back to an unfused
 # score-matrix allocation.
 _SDPA_VECTOR_QUERY_TOKEN_THRESHOLD = 8
-_SDPA_FULL_SUPPORTED_HEAD_DIMS = frozenset({64, 80, 128})
+
+# Narrower Qwen4 windows (Lightning MTP) stay on masked SDPA (M5 crossover).
+_QWEN4_GATHERED_MIN_QUERY_TOKENS = 16
+
+
+def qwen4_gathered_prefill_route(
+    query_tokens: int, cache_tokens: int, indexer_budget: int
+) -> bool:
+    """Whether Qwen4 text prefill uses sparse gathered QSA."""
+    return (
+        query_tokens >= _QWEN4_GATHERED_MIN_QUERY_TOKENS
+        and cache_tokens + query_tokens > indexer_budget
+    )
+
+
+_TEXT_MROPE_EQUAL_PLANES: list[tuple[Any, int, bool]] = []
+
+
+def qwen4_text_mrope_broadcast(position_ids: Any, length: int) -> bool:
+    """True for missing/2-D text ids, or 3-D mRoPE that is a text broadcast.
+
+    The parent LanguageModel tiles identical ``(1, L)`` positions to
+    ``(3, 1, L)`` for text-only mRoPE. Real image grids differ across the
+    three planes and must stay on the official mask+SDPA path. Shared by the
+    Qwen4 runtime eligibility gate and the scheduler's route pricing so both
+    sides decide identically for image-region chunks.
+    """
+    if position_ids is None:
+        return True
+    if mx is None or not isinstance(position_ids, mx.array):
+        return False
+    if position_ids.ndim == 2:
+        return tuple(position_ids.shape) == (1, length)
+    if position_ids.ndim != 3 or tuple(position_ids.shape) != (3, 1, length):
+        return False
+    for cached_ids, cached_len, cached_same in _TEXT_MROPE_EQUAL_PLANES:
+        if cached_ids is position_ids and cached_len == length:
+            return cached_same
+    same = bool(
+        mx.array_equal(position_ids[0], position_ids[1]).item()
+        and mx.array_equal(position_ids[1], position_ids[2]).item()
+    )
+    _TEXT_MROPE_EQUAL_PLANES.append((position_ids, length, same))
+    if len(_TEXT_MROPE_EQUAL_PLANES) > 8:
+        del _TEXT_MROPE_EQUAL_PLANES[:-8]
+    return same
+
+
+_SDPA_FULL_SUPPORTED_HEAD_DIMS = frozenset({64, 72, 80, 96, 128})
 _SDPA_VECTOR_SUPPORTED_HEAD_DIMS = frozenset({64, 96, 128, 256})
 # Default bytes/elem for the materialized unfused score matrix when the model's
 # compute dtype is unknown. MLX softmax accumulates in fp32, but the dominant
@@ -54,44 +116,54 @@ _SDPA_VECTOR_SUPPORTED_HEAD_DIMS = frozenset({64, 96, 128, 256})
 # dim-less path and matches the fp16/bf16 majority of MLX inference models.
 _SDPA_FALLBACK_SCORE_DTYPE_SIZE = 2
 
+# Conservative score width for head-dim-256 unfused memory estimates.
+# Keep the generic fallback width unchanged for other model profiles.
+SDPA256_UNFUSED_SCORE_DTYPE_SIZE = 4
+
 # Head dims whose multi-token prefill is routed to an O(L) tiled/online-softmax
 # kernel instead of the unfused O(L^2) score-matrix fallback. Populated at
 # runtime by the kernel patch that installs the route (see
 # omlx/patches/sdpa256_attention.py); empty otherwise, so the estimate stays
-# O(L^2) when no such kernel is active. Maps head_dim -> kv_tile (the kernel's
-# KV block width, which bounds the per-chunk score transient).
-_SDPA_TILED_PREFILL_HEAD_DIMS: dict[int, int] = {}
-_SDPA_TILED_MIN_KV_LEN = 8192
+# O(L^2) when no such kernel is active. Each entry records the query/KV shape
+# floor actually covered by the installed route plus a conservative score-tile
+# width for admission accounting.
+
+
+@dataclass(frozen=True)
+class _BoundedSDPAPrefillRoute:
+    min_query_len: int
+    min_kv_len: int
+    kv_tile: int
+    supports_array_mask: bool
+
+
+_SDPA_TILED_PREFILL_HEAD_DIMS: dict[int, tuple[_BoundedSDPAPrefillRoute, ...]] = {}
 
 
 def register_tiled_prefill_head_dim(
-    head_dim: int, *, min_kv_len: int = 8192, kv_tile: int = 1024
+    head_dim: int,
+    *,
+    min_query_len: int = 2,
+    min_kv_len: int = 8192,
+    kv_tile: int = 1024,
+    supports_array_mask: bool = False,
 ) -> None:
-    """Register a head_dim whose long-context prefill now uses an O(L) tiled
-    kernel, so the prefill memory estimate stops charging the O(L^2) score
-    matrix for it. Must be called in lockstep with installing the kernel route,
-    or the guard keeps rejecting valid long-context requests."""
-    global _SDPA_TILED_MIN_KV_LEN
-    _SDPA_TILED_PREFILL_HEAD_DIMS[int(head_dim)] = int(kv_tile)
-    _SDPA_TILED_MIN_KV_LEN = int(min_kv_len)
+    """Register a bounded long-context route installed for one head dim.
 
-
-# Bytes/elem of a model-built additive attention bias materialized as a
-# full [n_q_heads, query_tokens, kv_len] tensor per attention call (e.g.
-# inkling's banded relative-position mask). None when the loaded model
-# builds no such tensor. The fused-SDPA head_dim check cannot see this
-# allocation — it happens in model code before SDPA — so admission would
-# otherwise under-count exactly the long-context prefills that OOM.
-_ATTENTION_BIAS_TRANSIENT_DTYPE_SIZE: float | None = None
-
-
-def register_attention_bias_transient(dtype_size: float | None) -> None:
-    """Register (or clear with ``None``) a per-call additive attention-bias
-    materialization so prefill admission prices it. Call in lockstep with
-    model load/swap: the setting is process-wide, like the tiled head_dim
-    registry above."""
-    global _ATTENTION_BIAS_TRANSIENT_DTYPE_SIZE
-    _ATTENTION_BIAS_TRANSIENT_DTYPE_SIZE = float(dtype_size) if dtype_size else None
+    Multiple native routes may cover the same head dimension at different
+    thresholds and mask capabilities. Store them independently so combining
+    registrations cannot invent coverage no individual route guarantees.
+    """
+    head_dim = int(head_dim)
+    route = _BoundedSDPAPrefillRoute(
+        min_query_len=max(2, int(min_query_len)),
+        min_kv_len=max(1, int(min_kv_len)),
+        kv_tile=max(1, int(kv_tile)),
+        supports_array_mask=bool(supports_array_mask),
+    )
+    routes = _SDPA_TILED_PREFILL_HEAD_DIMS.get(head_dim, ())
+    if route not in routes:
+        _SDPA_TILED_PREFILL_HEAD_DIMS[head_dim] = (*routes, route)
 
 
 def estimate_unfused_sdpa_call_bytes(
@@ -101,12 +173,7 @@ def estimate_unfused_sdpa_call_bytes(
     head_dim: int,
     score_dtype_size: float = _SDPA_FALLBACK_SCORE_DTYPE_SIZE,
 ) -> int:
-    """Transient bytes for ONE SDPA call taking the unfused fallback: the
-    materialized ``[n_q, query_tokens, kv_len]`` score matrix plus the fp32
-    output. Shared by the per-request prefill-peak estimate
-    (``MemoryMonitor._estimate_sdpa_activation_bytes``) and the sdpa256 route
-    gate (``patches/sdpa256_attention._tiled_route_required``) so the guard
-    and the router price the unfused path with the same math (issue #2204)."""
+    """Estimate one unfused call's score matrix and FP32 output allocation."""
     scores = n_q_heads * query_tokens * kv_len * score_dtype_size
     output = n_q_heads * query_tokens * head_dim * 4
     return int(scores + output)
@@ -160,6 +227,11 @@ class MemoryMonitor:
         >>> block_mem = monitor.estimate_block_memory(64)  # 64 tokens
     """
 
+    # Additive attention bias the model builds before SDPA, where the fused-SDPA
+    # check cannot see it: bytes per element and, if built in blocks, the cap.
+    _attention_bias_dtype_size: float | None = None
+    _attention_bias_max_elements: int | None = None
+
     def __init__(
         self,
         max_kv_cache_memory: int | None,
@@ -209,6 +281,8 @@ class MemoryMonitor:
         self._head_dim: Optional[int] = None
         # KV storage width; may be fractional with TurboQuant.
         self._dtype_size: float = 2
+        self._prefill_dtype_size: float = 2
+        self._affine_prefill: bool = False
         self._kv_bytes_per_token_override: float | None = None
         # SDPA score-matrix width = model compute/activation dtype, distinct from
         # _dtype_size (which the scheduler may override to a fractional TurboQuant
@@ -222,13 +296,14 @@ class MemoryMonitor:
         # full-attention formula. Empty for non-hybrid models.
         self._rotating_layer_specs: tuple[tuple[int, int], ...] = ()
         self._prefill_memory_profile: PrefillMemoryProfile | None = None
-        # Fixed-shape ANE prefill I/O surfaces (issue #2841); set via
-        # set_model_info, 0 unless the Qwen ANE prefill backend is attached.
+        # ANE program weights the driver wires during prefill (issue #2841);
+        # set via set_model_info, 0 unless the Qwen ANE backend is attached.
         self._ane_prefill_transient_bytes: int = 0
+        self._prefill_scratch_bytes: int = 0
+        self._prefill_scratch_min_tokens: int = 1
         # Fixed per-sequence recurrent state (GDN/Mamba ArraysCache),
         # measured once from a live cache after the first prefill chunk.
         self._fixed_state_bytes: int = 0
-
         # PagedCacheManager for KV cache memory measurement
         self._paged_cache_manager: Optional["PagedCacheManager"] = None
         self._block_size: int = 256  # Default block size
@@ -397,14 +472,24 @@ class MemoryMonitor:
         return 0
 
     def clear_ane_prefill_transient(self) -> None:
-        """Stop reserving ANE prefill I/O surfaces after the banks are shed.
+        """Stop reserving ANE prefill memory after the banks are shed.
 
         The reservation is snapshotted at load; once the runtime headroom
-        rung releases the banks the surfaces are gone, so keeping the term
+        rung releases the banks the programs are gone, so keeping the term
         would make every later admission pass pause for memory that can no
         longer be reclaimed. The next load re-prices it via set_model_info.
         """
         self._ane_prefill_transient_bytes = 0
+
+    def set_ane_prefill_transient_bytes(self, value: int) -> None:
+        """Refresh the reservation after VLM ANE compilation."""
+        self._ane_prefill_transient_bytes = max(int(value), 0)
+
+    def set_attention_bias_transient(
+        self, dtype_size: float | None, max_elements: int | None = None
+    ) -> None:
+        self._attention_bias_dtype_size = float(dtype_size) if dtype_size else None
+        self._attention_bias_max_elements = max_elements
 
     def set_model_info(
         self,
@@ -419,6 +504,10 @@ class MemoryMonitor:
         rotating_layer_specs: Sequence[tuple[int, int]] | None = None,
         prefill_memory_profile: PrefillMemoryProfile | None = None,
         ane_prefill_transient_bytes: int = 0,
+        prefill_dtype_size: Optional[float] = None,
+        affine_prefill: bool = False,
+        prefill_scratch_bytes: int = 0,
+        prefill_scratch_min_tokens: int = 1,
     ) -> None:
         """
         Set model information for memory estimation.
@@ -450,11 +539,28 @@ class MemoryMonitor:
             prefill_memory_profile: Optional model-specific strategy for cache
                 and prefill transient shapes that the uniform estimator cannot
                 represent.
+            prefill_dtype_size: Bytes per KV element while a prompt prefills.
+                Defaults to ``dtype_size``. A cache that is quantized after
+                prefill holds the full-width KV, and briefly both copies,
+                before it shrinks to ``dtype_size``.
+            affine_prefill: Reserve one unpacked FP32 layer and bounded
+                attention scores for incremental signed-affine prefill.
+            prefill_scratch_bytes: Additional fixed transient for an installed
+                model-instance prefill route, added to the per-chunk estimate.
+            prefill_scratch_min_tokens: First query length that incurs this
+                reserve. Retain it at larger lengths to keep a monotone bound
+                for adaptive chunk sizing, including routes with an upper cap.
         """
         self._num_layers = num_layers
         self._num_kv_heads = num_kv_heads
         self._head_dim = head_dim
         self._dtype_size = dtype_size
+        self._prefill_dtype_size = (
+            prefill_dtype_size
+            if prefill_dtype_size is not None and prefill_dtype_size > 0
+            else dtype_size
+        )
+        self._affine_prefill = affine_prefill
         self._score_dtype_size = (
             compute_dtype_size
             if compute_dtype_size and compute_dtype_size > 0
@@ -478,10 +584,11 @@ class MemoryMonitor:
             if count > 0 and window > 0
         )
         self._prefill_memory_profile = prefill_memory_profile
-        # ANE prefill I/O surfaces are dirtied by the first long prompt, on
-        # top of the KV+SDPA peak, so admission must price them or the hard
-        # watermark aborts the request mid-prefill (issue #2841).
+        # The ANE driver wires the program weights outside phys_footprint
+        # during prefill, on top of the KV+SDPA peak (issue #2841).
         self._ane_prefill_transient_bytes = max(int(ane_prefill_transient_bytes), 0)
+        self._prefill_scratch_bytes = max(int(prefill_scratch_bytes), 0)
+        self._prefill_scratch_min_tokens = max(int(prefill_scratch_min_tokens), 1)
         # A new model's fixed state must be re-measured; a stale value from
         # the previous model would silently mis-charge admission.
         self._fixed_state_bytes = 0
@@ -630,7 +737,7 @@ class MemoryMonitor:
             layers = self._num_layers or 0
         kv_heads = self._num_kv_heads or 0
         dim = self._head_dim or 0
-        dtype = self._dtype_size
+        dtype = self._prefill_dtype_size
 
         if not (layers and kv_heads and dim):
             return 0
@@ -667,8 +774,11 @@ class MemoryMonitor:
         if num_tokens <= 0:
             return 0
         if self._prefill_memory_profile is not None:
-            return self._prefill_memory_profile.estimate_resident_kv_bytes(
-                num_tokens, chunk_tokens=chunk_tokens
+            return (
+                self._prefill_memory_profile.estimate_resident_kv_bytes(
+                    num_tokens, chunk_tokens=chunk_tokens
+                )
+                + self._fixed_state_bytes
             )
         total = self.estimate_prompt_kv_bytes(num_tokens)
 
@@ -714,10 +824,11 @@ class MemoryMonitor:
         # Model-built additive bias (e.g. inkling's banded mask) is
         # materialized regardless of which SDPA route runs.
         bias = 0
-        if _ATTENTION_BIAS_TRANSIENT_DTYPE_SIZE is not None:
-            bias = int(
-                n_q * query_tokens * kv_len * _ATTENTION_BIAS_TRANSIENT_DTYPE_SIZE
-            )
+        if self._attention_bias_dtype_size is not None:
+            elements = n_q * query_tokens * kv_len
+            if self._attention_bias_max_elements:
+                elements = min(elements, self._attention_bias_max_elements)
+            bias = int(elements * self._attention_bias_dtype_size)
 
         output = n_q * query_tokens * hd * 4
         if self._uses_fused_sdpa(query_tokens, kv_len):
@@ -729,12 +840,14 @@ class MemoryMonitor:
         # [n_q, query_tokens, kv_len] matrix. This matches the kernel's route
         # gate (query_len > 1, kv_len >= threshold); any query_len <= 1 already
         # returned above via the fused vector path.
-        kv_tile = _SDPA_TILED_PREFILL_HEAD_DIMS.get(hd)
-        if (
-            kv_tile is not None
-            and query_tokens > 1
-            and kv_len >= _SDPA_TILED_MIN_KV_LEN
-        ):
+        bounded_routes = _SDPA_TILED_PREFILL_HEAD_DIMS.get(hd, ())
+        matching_routes = [
+            route
+            for route in bounded_routes
+            if query_tokens >= route.min_query_len and kv_len >= route.min_kv_len
+        ]
+        if matching_routes:
+            kv_tile = max(route.kv_tile for route in matching_routes)
             tile_scores = (
                 n_q * query_tokens * min(kv_tile, kv_len) * self._score_dtype_size
             )
@@ -760,9 +873,9 @@ class MemoryMonitor:
         cache pool / python heap overhead (absorbed by enforcer's hard
         threshold margin — see MemorySettings.hard_threshold).
 
-        MLX SDPA only uses fused full-attention kernels for the head dimensions
-        supported by ``ScaledDotProductAttention::use_fallback``. Unsupported
-        prefill chunks fall back to an unfused fp32 score matrix whose K
+        MLX SDPA uses its fused full-attention kernels only for shapes accepted
+        by ``ScaledDotProductAttention::use_fallback``. Other prefill chunks
+        fall back to an unfused score matrix whose K
         dimension spans the full key/value context. With prefix-cache hits,
         that context is ``new_tokens + cached_tokens``, not just the new suffix.
         Passing only ``new_tokens`` here silently under-counts long-context
@@ -805,7 +918,7 @@ class MemoryMonitor:
         # raised false-positive 400s on small prompts.
         eff_chunk = min(chunk_size, new_tokens)
         full_kv_len = new_tokens + max(cached_tokens, 0)
-        attn = self._estimate_sdpa_activation_bytes(eff_chunk, full_kv_len)
+        attn = self.estimate_chunk_transient_bytes(eff_chunk, full_kv_len)
 
         # KV growth attributable to this request: only the new tokens.
         # The cached portion is already counted in the caller's current-usage
@@ -814,7 +927,40 @@ class MemoryMonitor:
         kv = self.estimate_resident_kv_bytes(new_tokens, chunk_tokens=eff_chunk)
         return attn + kv + self._ane_prefill_transient_bytes
 
-    def estimate_chunk_transient_bytes(self, n_tokens: int, kv_len: int) -> int:
+    def is_qwen4_gathered_prefill_profile(self) -> bool:
+        """True when this monitor prices Qwen4 QSA gathered-core prefill."""
+        return isinstance(
+            self._prefill_memory_profile, _Qwen4ExpPrefillMemoryProfile
+        )
+
+    def uses_flat_overhead_accounting(self) -> bool:
+        """Use static token costs and charge released pool overhead once."""
+        return isinstance(
+            self._prefill_memory_profile,
+            (
+                _Qwen4ExpPrefillMemoryProfile,
+                _GLM5NextPrefillMemoryProfile,
+                _DeepSeekV41PrefillMemoryProfile,
+            ),
+        )
+
+    def qwen4_gathered_prefill_route(
+        self, query_tokens: int, cache_tokens: int
+    ) -> bool:
+        profile = self._prefill_memory_profile
+        return isinstance(
+            profile, _Qwen4ExpPrefillMemoryProfile
+        ) and qwen4_gathered_prefill_route(
+            query_tokens, cache_tokens, profile.indexer_budget
+        )
+
+    def estimate_chunk_transient_bytes(
+        self,
+        n_tokens: int,
+        kv_len: int,
+        *,
+        gathered_core: bool = False,
+    ) -> int:
         """Transient SDPA activation bytes for ONE prefill chunk.
 
         Isolates the per-chunk attention transient — the spike that drives
@@ -829,12 +975,37 @@ class MemoryMonitor:
         and scale with total ``kv_len``.
 
         Returns 0 when model info is unavailable.
+
+        ``gathered_core`` prices Qwen4 QSA as a gathered core instead of
+        dense Q×kv_len.
         """
+        scratch = (
+            self._prefill_scratch_bytes
+            if n_tokens >= self._prefill_scratch_min_tokens
+            else 0
+        )
         if self._prefill_memory_profile is not None:
-            return self._prefill_memory_profile.estimate_prefill_transient_bytes(
-                n_tokens, kv_len
-            )
-        return self._estimate_sdpa_activation_bytes(n_tokens, kv_len)
+            profile = self._prefill_memory_profile
+            if isinstance(profile, _Qwen4ExpPrefillMemoryProfile):
+                return scratch + profile.estimate_prefill_transient_bytes(
+                    n_tokens,
+                    kv_len,
+                    gathered_core=gathered_core,
+                )
+            return scratch + profile.estimate_prefill_transient_bytes(n_tokens, kv_len)
+        transient = self._estimate_sdpa_activation_bytes(n_tokens, kv_len)
+        if self._affine_prefill and n_tokens > 0 and kv_len > 0:
+            from .affine4 import _MAX_SCORE_ELEMENTS
+
+            heads = self._num_attention_heads or self._num_kv_heads or 0
+            kv_heads = self._num_kv_heads or 0
+            dim = self._head_dim or 0
+            rows = max(1, _MAX_SCORE_ELEMENTS // max(1, heads * kv_len))
+            scores = heads * min(n_tokens, rows) * kv_len * 4
+            unpacked_kv = 2 * kv_heads * kv_len * dim * 4
+            query_and_output = 2 * heads * n_tokens * dim * 4
+            transient = max(transient, unpacked_kv + scores + query_and_output)
+        return transient + scratch
 
     def estimate_blocks_to_free(self, bytes_to_free: int, block_size: int) -> int:
         """
@@ -1198,14 +1369,620 @@ class _DeepSeekV4PrefillMemoryProfile:
         return max(candidates, default=0)
 
 
+@dataclass(frozen=True)
+class _Qwen4ExpPrefillMemoryProfile:
+    """Prefill estimator for Qwen4 / Flash-Next hybrid GDN + QSA.
+
+    GDN layers keep a fixed recurrent state. QSA core attention, once the
+    gathered path is active, attends at most ``indexer_budget`` tokens.
+    The indexer still scores every compressed block (``kv_len / r``).
+    Dense ``Q x kv_len`` SDPA is the wrong price for that core.
+    """
+
+    qsa_layers: int
+    num_attention_heads: int
+    num_kv_heads: int
+    head_dim: int
+    indexer_n_heads: int
+    indexer_head_dim: int
+    indexer_budget: int
+    compress_ratio: int
+    dtype_size: float
+    score_dtype_size: float
+
+    def estimate_resident_kv_bytes(
+        self, num_tokens: int, *, chunk_tokens: int = 1
+    ) -> int:
+        if num_tokens <= 0 or self.qsa_layers <= 0:
+            return 0
+        per_layer = (
+            2 * self.num_kv_heads * self.head_dim * self.dtype_size
+            + self.indexer_head_dim * self.dtype_size
+            + 3 * 8
+        )
+        return int(self.qsa_layers * per_layer * int(num_tokens))
+
+    def estimate_prefill_transient_bytes(
+        self,
+        query_tokens: int,
+        kv_len: int,
+        *,
+        gathered_core: bool = False,
+    ) -> int:
+        if query_tokens <= 0 or kv_len <= 0:
+            return 0
+        query_tokens = int(query_tokens)
+        kv_len = int(kv_len)
+        pooled = max(kv_len // max(self.compress_ratio, 1), 1)
+        indexer = int(
+            self.indexer_n_heads * query_tokens * pooled * 4
+            + self.indexer_n_heads * query_tokens * self.indexer_head_dim * 4
+        )
+        core_kv = kv_len
+        if gathered_core and kv_len > self.indexer_budget:
+            core_kv = min(kv_len, self.indexer_budget + self.compress_ratio - 1)
+
+        # The head_dim-256 sdpa256 patch keeps long-context prefill O(L):
+        # consult the same bounded-route registry the generic estimator uses
+        # (issue #2204 follow-up). Without it this profile always charges the
+        # dense Q x kv_len matrix, which made the guard shrink VLM chunks to
+        # crawl speed on 160k-context prefills even though the router forces
+        # a bounded kernel there.
+        core = estimate_unfused_sdpa_call_bytes(
+            self.num_attention_heads,
+            query_tokens,
+            core_kv,
+            self.head_dim,
+            SDPA256_UNFUSED_SCORE_DTYPE_SIZE,
+        )
+        bounded_routes = _SDPA_TILED_PREFILL_HEAD_DIMS.get(self.head_dim, ())
+        matching_routes = [
+            route
+            for route in bounded_routes
+            if route.supports_array_mask
+            and query_tokens >= route.min_query_len
+            and core_kv >= route.min_kv_len
+        ]
+        if matching_routes:
+            # Match the generic estimator's O(L) bound: fp32 output plus one
+            # fp32 score tile (largest registered tile). The core_kv is the
+            # K width of the real core-attention call, so a gathered QSA call
+            # whose reduced K is below the route floor stays dense-priced.
+            kv_tile = max(route.kv_tile for route in matching_routes)
+            tile_scores = (
+                self.num_attention_heads
+                * query_tokens
+                * min(kv_tile, core_kv)
+                * SDPA256_UNFUSED_SCORE_DTYPE_SIZE
+            )
+            output = (
+                self.num_attention_heads * query_tokens * self.head_dim * 4
+            )
+            core = int(output + tile_scores)
+        return indexer + core
+
+
+# Match the sparse-MLA threshold in Glm5NextSparseAttention.__call__.
+_GLM5_NEXT_SPARSE_MLA_MIN_KV = 4096
+_GLM5_NEXT_BATCHED_TILE_MIN_ROWS = 32
+_GLM5_NEXT_GATHERED_ATTENTION_MAX_ROWS = 8
+
+# FP32 projection outputs can coexist with their FP16/BF16 kernel inputs.
+_GLM5_NEXT_EXACT_BLOCK_PROMOTION_DTYPE_SIZE = 4
+
+
+@dataclass(frozen=True)
+class _GLM5NextPrefillMemoryProfile:
+    """Estimate GLM-5.x prefill memory for GDN and sparse MLA.
+
+    Charge the larger layer transient; the scheduler accounts for pool overhead.
+    """
+
+    sparse_layers: int
+    linear_layers: int
+    num_attention_heads: int
+    qk_nope_head_dim: int
+    v_head_dim: int
+    kv_lora_rank: int
+    index_n_heads: int
+    index_head_dim: int
+    index_topk: int
+    index_kpool: int
+    linear_num_heads: int
+    linear_head_dim: int
+    moe_top_k: int
+    hidden_size: int
+    dtype_size: float
+    score_dtype_size: float
+    fused_sparse_kernels: bool
+
+    def estimate_resident_kv_bytes(
+        self, num_tokens: int, *, chunk_tokens: int = 1
+    ) -> int:
+        if num_tokens <= 0 or self.sparse_layers <= 0:
+            return 0
+        # Store one latent and pooled indexer keys; the value cache has zero width.
+        # The monitor measures fixed GDN state separately.
+        per_token = self.kv_lora_rank + self.index_head_dim // max(
+            self.index_kpool, 1
+        )
+        return int(self.sparse_layers * per_token * self.dtype_size * int(num_tokens))
+
+    def estimate_prefill_transient_bytes(
+        self, query_tokens: int, kv_len: int
+    ) -> int:
+        if query_tokens <= 0 or kv_len <= 0:
+            return 0
+        query_tokens = int(query_tokens)
+        kv_len = int(kv_len)
+        moe = query_tokens * self.moe_top_k * self.hidden_size * self.dtype_size * 2
+
+        if kv_len <= self.index_topk:
+            core = estimate_unfused_sdpa_call_bytes(
+                self.num_attention_heads,
+                query_tokens,
+                kv_len,
+                self.qk_nope_head_dim,
+                self.score_dtype_size,
+            )
+            bounded_routes = _SDPA_TILED_PREFILL_HEAD_DIMS.get(
+                self.qk_nope_head_dim, ()
+            )
+            matching_routes = [
+                route
+                for route in bounded_routes
+                if route.supports_array_mask
+                and query_tokens >= route.min_query_len
+                and kv_len >= route.min_kv_len
+            ]
+            if matching_routes:
+                kv_tile = max(route.kv_tile for route in matching_routes)
+                core = (
+                    self.num_attention_heads
+                    * query_tokens
+                    * min(kv_tile, kv_len)
+                    * self.score_dtype_size
+                    + self.num_attention_heads * query_tokens * self.qk_nope_head_dim * 4
+                )
+            kv_expand = (
+                kv_len
+                * self.num_attention_heads
+                * (self.qk_nope_head_dim + self.v_head_dim)
+                * self.dtype_size
+            )
+            sparse = core + kv_expand + moe
+        else:
+            pooled = max(kv_len // max(self.index_kpool, 1), 1)
+            if self.fused_sparse_kernels:
+                padded_rows = -(-query_tokens // 64) * 64
+                padded_keys = -(-pooled // 64) * 64
+                row_chunks = -(-query_tokens // 512)
+                tile_scores = (
+                    padded_rows * padded_keys * (2 * self.score_dtype_size + 2)
+                    + row_chunks * padded_keys * self.index_head_dim * self.dtype_size
+                )
+                batched_tail_scores = (
+                    self.index_n_heads
+                    * min(query_tokens, _GLM5_NEXT_BATCHED_TILE_MIN_ROWS - 1)
+                    * pooled
+                    * 4
+                )
+                scores = max(tile_scores, batched_tail_scores)
+            else:
+                scores = self.index_n_heads * query_tokens * pooled * 4
+            indexer = (
+                scores
+                + query_tokens * (self.index_n_heads + 1) * self.index_head_dim * self.dtype_size
+            )
+            q_latent = (
+                query_tokens * self.num_attention_heads * self.kv_lora_rank * self.dtype_size
+            )
+            if kv_len < _GLM5_NEXT_SPARSE_MLA_MIN_KV:
+                core = (
+                    kv_len
+                    * self.num_attention_heads
+                    * (self.qk_nope_head_dim + self.v_head_dim)
+                    * (self.dtype_size + _GLM5_NEXT_EXACT_BLOCK_PROMOTION_DTYPE_SIZE)
+                )
+            elif self.fused_sparse_kernels:
+                selected = query_tokens * (self.index_topk + self.index_kpool - 1) * 16
+                projected = (
+                    2
+                    * query_tokens
+                    * self.num_attention_heads
+                    * self.v_head_dim
+                    * self.dtype_size
+                )
+                short_gather = (
+                    min(query_tokens, _GLM5_NEXT_GATHERED_ATTENTION_MAX_ROWS)
+                    * self.index_topk
+                    * self.kv_lora_rank
+                    * self.dtype_size
+                )
+                core = q_latent + selected + projected + short_gather
+            else:
+                core = (
+                    query_tokens
+                    * min(self.index_topk, kv_len)
+                    * self.kv_lora_rank
+                    * self.dtype_size
+                )
+            sparse = indexer + q_latent + core + moe
+
+        gdn = (
+            query_tokens * self.linear_num_heads * self.linear_head_dim * self.dtype_size * 8
+            + query_tokens * self.linear_num_heads * 64 * 4
+        )
+        return int(max(sparse, gdn + moe))
+
+
+def _make_glm5_next_prefill_memory_profile(
+    config: Any,
+    *,
+    compute_dtype_size: float,
+) -> PrefillMemoryProfile | None:
+    num_layers = _cfg_get(config, "num_hidden_layers")
+    num_attention_heads = _cfg_get(config, "num_attention_heads")
+    qk_nope_head_dim = _cfg_get(config, "qk_nope_head_dim")
+    v_head_dim = _cfg_get(config, "v_head_dim")
+    kv_lora_rank = _cfg_get(config, "kv_lora_rank")
+    index_n_heads = _cfg_get(config, "index_n_heads")
+    index_head_dim = _cfg_get(config, "index_head_dim")
+    index_topk = _cfg_get(config, "index_topk")
+    index_kpool = _cfg_get(config, "index_kpool")
+    required = (
+        num_layers,
+        num_attention_heads,
+        qk_nope_head_dim,
+        v_head_dim,
+        kv_lora_rank,
+        index_n_heads,
+        index_head_dim,
+        index_topk,
+        index_kpool,
+    )
+    if not all(_pos_int(value) for value in required):
+        return None
+    if not isinstance(compute_dtype_size, (int, float)) or compute_dtype_size <= 0:
+        return None
+    layer_types = _cfg_get(config, "layer_types") or ()
+    sparse_layers = sum(
+        1 for kind in layer_types if kind == "deepseek_sparse_attention"
+    )
+    linear_layers = sum(1 for kind in layer_types if kind == "linear_attention")
+    if sparse_layers <= 0:
+        return None
+    linear_cfg = _cfg_get(config, "linear_attn_config") or {}
+    linear_num_heads = linear_cfg.get("num_heads")
+    linear_head_dim = linear_cfg.get("head_dim")
+    if not _pos_int(linear_num_heads):
+        linear_num_heads = num_attention_heads
+    if not _pos_int(linear_head_dim):
+        return None
+    hidden_size = _cfg_get(config, "hidden_size")
+    moe_top_k = _cfg_get(config, "num_experts_per_tok")
+    if not _pos_int(hidden_size):
+        return None
+    if not _pos_int(moe_top_k):
+        moe_top_k = 1
+    return _GLM5NextPrefillMemoryProfile(
+        sparse_layers=sparse_layers,
+        linear_layers=linear_layers,
+        num_attention_heads=int(num_attention_heads),
+        qk_nope_head_dim=int(qk_nope_head_dim),
+        v_head_dim=int(v_head_dim),
+        kv_lora_rank=int(kv_lora_rank),
+        index_n_heads=int(index_n_heads),
+        index_head_dim=int(index_head_dim),
+        index_topk=int(index_topk),
+        index_kpool=int(index_kpool),
+        linear_num_heads=int(linear_num_heads),
+        linear_head_dim=int(linear_head_dim),
+        moe_top_k=int(moe_top_k),
+        hidden_size=int(hidden_size),
+        dtype_size=float(compute_dtype_size),
+        score_dtype_size=float(compute_dtype_size),
+        fused_sparse_kernels=compute_dtype_size == 2
+        and int(num_attention_heads) in (32, 64)
+        and int(index_n_heads) == 32
+        and int(index_head_dim) == 128
+        and int(index_topk) // int(index_kpool) == 512
+        and int(kv_lora_rank) == 512
+        and native_indexer_available()
+        and attention_fast.has_symbol("sparse_mla_attention"),
+    )
+
+
+def _make_qwen4_exp_prefill_memory_profile(
+    config: Any,
+    *,
+    compute_dtype_size: float,
+) -> PrefillMemoryProfile | None:
+    num_layers = _cfg_get(config, "num_hidden_layers")
+    num_attention_heads = _cfg_get(config, "num_attention_heads")
+    num_kv_heads = _cfg_get(config, "num_key_value_heads")
+    head_dim = _cfg_get(config, "head_dim")
+    indexer_n_heads = _cfg_get(config, "indexer_n_heads")
+    indexer_head_dim = _cfg_get(config, "indexer_head_dim")
+    indexer_budget = _cfg_get(config, "indexer_budget")
+    compress_ratio = _cfg_get(config, "indexer_compress_ratio")
+    required = (
+        num_layers,
+        num_attention_heads,
+        num_kv_heads,
+        head_dim,
+        indexer_n_heads,
+        indexer_head_dim,
+        indexer_budget,
+        compress_ratio,
+    )
+    if not all(_pos_int(value) for value in required):
+        return None
+    if not isinstance(compute_dtype_size, (int, float)) or compute_dtype_size <= 0:
+        return None
+    layer_types = _cfg_get(config, "layer_types") or ()
+    qsa_layers = sum(
+        1
+        for kind in layer_types
+        if kind in {"qwen_sparse_attention", "full_attention"}
+    )
+    if qsa_layers <= 0:
+        interval = _cfg_get(config, "full_attention_interval") or 4
+        if not _pos_int(interval):
+            return None
+        qsa_layers = int(num_layers) // int(interval)
+    if qsa_layers <= 0:
+        return None
+    return _Qwen4ExpPrefillMemoryProfile(
+        qsa_layers=qsa_layers,
+        num_attention_heads=int(num_attention_heads),
+        num_kv_heads=int(num_kv_heads),
+        head_dim=int(head_dim),
+        indexer_n_heads=int(indexer_n_heads),
+        indexer_head_dim=int(indexer_head_dim),
+        indexer_budget=int(indexer_budget),
+        compress_ratio=int(compress_ratio),
+        dtype_size=float(compute_dtype_size),
+        score_dtype_size=float(compute_dtype_size),
+    )
+
+
+@dataclass(frozen=True)
+class _DeepSeekV41PrefillMemoryProfile:
+    """Estimate packed sparse attention with one layer of transient buffers.
+
+    Resident K/V uses 16-element scale groups; index keys use 32-element groups.
+    Only KV source layers store growing keys. Sliding windows remain bounded.
+    """
+
+    num_attention_heads: int
+    head_dim: int
+    dim: int
+    window_size: int
+    index_topk: int
+    index_n_heads: int
+    index_head_dim: int
+    n_activated_experts: int
+    moe_inter_dim: int
+    hc_mult: int
+    resident_kv_bytes_per_token: int
+    dtype_size: float
+
+    def estimate_resident_kv_bytes(
+        self, num_tokens: int, *, chunk_tokens: int = 1
+    ) -> int:
+        if num_tokens <= 0:
+            return 0
+        return int(self.resident_kv_bytes_per_token) * int(num_tokens)
+
+    def estimate_prefill_transient_bytes(
+        self, query_tokens: int, kv_len: int
+    ) -> int:
+        if query_tokens <= 0 or kv_len <= 0:
+            return 0
+        query_tokens = int(query_tokens)
+        head_width = self.num_attention_heads * self.head_dim
+        # q latent -> per-head expansion, plus the mirrored output stream
+        # before the LoRA-factorized o projection.
+        q_heads = query_tokens * head_width * self.dtype_size * 2
+        # Conservative gather of the selected packed latents into per-query
+        # bf16; the native kernel streams this below the charge.
+        selected = min(self.index_topk, int(kv_len)) + self.window_size
+        gather = query_tokens * selected * self.head_dim * self.dtype_size
+        indexer = (
+            query_tokens * self.index_n_heads * self.index_head_dim * self.dtype_size
+        )
+        # Hyper-connection: hc_mult parallel streams of the residual, three
+        # concurrent copies around mix/pre/post, plus the fp32 weights row.
+        hc = query_tokens * self.hc_mult * (
+            3 * self.dim * self.dtype_size + 4
+        )
+        # MoE: routed gather, gate/up intermediates and the down projection
+        # for the activated experts of one layer.
+        moe = (
+            query_tokens
+            * self.n_activated_experts
+            * (2 * self.moe_inter_dim + self.dim)
+            * self.dtype_size
+        )
+        return int(q_heads + gather + indexer + hc + moe)
+
+
+def _make_deepseek_v41_prefill_memory_profile(
+    config: Any,
+    *,
+    compute_dtype_size: float,
+) -> PrefillMemoryProfile | None:
+    dim = _cfg_get(config, "dim")
+    head_dim = _cfg_get(config, "head_dim")
+    n_heads = _cfg_get(config, "n_heads")
+    window_size = _cfg_get(config, "window_size")
+    index_topk = _cfg_get(config, "index_topk")
+    index_n_heads = _cfg_get(config, "index_n_heads")
+    index_head_dim = _cfg_get(config, "index_head_dim")
+    n_activated = _cfg_get(config, "n_activated_experts")
+    moe_inter_dim = _cfg_get(config, "moe_inter_dim")
+    hc_mult = _cfg_get(config, "hc_mult")
+    compress_ratios = _cfg_get(config, "compress_ratios")
+    kv_sources = _cfg_get(config, "kv_source_layers") or ()
+    index_sources = _cfg_get(config, "index_source_layers") or ()
+    required = (
+        dim,
+        head_dim,
+        n_heads,
+        window_size,
+        index_topk,
+        index_n_heads,
+        index_head_dim,
+        n_activated,
+        moe_inter_dim,
+        hc_mult,
+    )
+    if not all(_pos_int(value) for value in required):
+        return None
+    if not isinstance(compute_dtype_size, (int, float)) or compute_dtype_size <= 0:
+        return None
+    if not isinstance(compress_ratios, Sequence) or isinstance(
+        compress_ratios, (str, bytes)
+    ):
+        return None
+    if isinstance(kv_sources, (str, bytes)) or isinstance(index_sources, (str, bytes)):
+        return None
+
+    kv_latent = int(head_dim) // 2 + int(head_dim) // 16
+    index_latent = int(index_head_dim) // 2 + int(index_head_dim) // 32
+    per_token = 0
+    for layer_id in tuple(kv_sources):
+        if not _pos_int(layer_id) and layer_id != 0:
+            return None
+        if not (0 <= int(layer_id) < len(compress_ratios)):
+            return None
+        ratio = compress_ratios[int(layer_id)]
+        if not _pos_int(ratio):
+            return None
+        per_token += kv_latent // int(ratio)
+    for layer_id in tuple(index_sources):
+        if not _pos_int(layer_id) and layer_id != 0:
+            return None
+        if not (0 <= int(layer_id) < len(compress_ratios)):
+            return None
+        ratio = compress_ratios[int(layer_id)]
+        if not _pos_int(ratio):
+            return None
+        # Other index layers reuse the keys stored by the KV source layer.
+        if layer_id in kv_sources:
+            per_token += index_latent // int(ratio)
+
+    return _DeepSeekV41PrefillMemoryProfile(
+        num_attention_heads=int(n_heads),
+        head_dim=int(head_dim),
+        dim=int(dim),
+        window_size=int(window_size),
+        index_topk=int(index_topk),
+        index_n_heads=int(index_n_heads),
+        index_head_dim=int(index_head_dim),
+        n_activated_experts=int(n_activated),
+        moe_inter_dim=int(moe_inter_dim),
+        hc_mult=int(hc_mult),
+        resident_kv_bytes_per_token=per_token,
+        dtype_size=float(compute_dtype_size),
+    )
+
+
+@dataclass(frozen=True)
+class _Ernie55PrefillMemoryProfile:
+    config: Any
+    dtype_size: float
+
+    def estimate_resident_kv_bytes(
+        self, num_tokens: int, *, chunk_tokens: int = 1
+    ) -> int:
+        c = self.config
+        window = min(num_tokens, c.sliding_window + chunk_tokens - 1)
+        pooled = sum(num_tokens // r + window for r in c.compress_ratios if r != -2)
+        latent = c.compress_ratios.count(-2) * num_tokens
+        width = c.hybrid_mla_kv_lora_rank + c.hybrid_mla_qk_rope_head_dim
+        return int(
+            (pooled * c.head_dim + latent * (width + c.index_head_dim))
+            * self.dtype_size
+        )
+
+    def estimate_prefill_transient_bytes(self, query_tokens: int, kv_len: int) -> int:
+        return int(
+            max(
+                self._mla_bytes(query_tokens, kv_len),
+                self._hca_bytes(query_tokens, kv_len),
+            )
+        )
+
+    def _mla_bytes(self, query_tokens: int, kv_len: int) -> float:
+        c = self.config
+        heads = c.hybrid_mla_num_attention_heads
+        if ernie55_sparse_prefill_available():
+            latent = c.hybrid_mla_kv_lora_rank
+            queries = heads * (
+                c.hybrid_mla_qk_nope_head_dim + c.hybrid_mla_qk_rope_head_dim
+            )
+            latent_queries_and_outputs = 2 * heads * latent
+            values_and_gates = 3 * heads * c.hybrid_mla_v_head_dim
+            index_queries = 3 * c.index_n_heads * c.index_head_dim
+            scores = min(query_tokens, max_rows_per_call(kv_len)) * kv_len
+            cache_growth = kv_len * (
+                latent + c.hybrid_mla_qk_rope_head_dim + c.index_head_dim
+            )
+            per_row = (
+                queries + latent_queries_and_outputs + values_and_gates + index_queries
+            )
+            return (query_tokens * per_row + scores + cache_growth) * self.dtype_size
+        scores = query_tokens * kv_len
+        dense_kv = (
+            kv_len
+            * heads
+            * (c.hybrid_mla_qk_nope_head_dim + c.hybrid_mla_v_head_dim)
+            * self.dtype_size
+        )
+        rope_and_sdpa_scores = 2 * self.dtype_size * heads * scores
+        ranks_keys = kv_len > c.index_topk + c.sliding_window
+        bf16_and_fp32_index_scores = (2 + 4) * c.index_n_heads * scores
+        return dense_kv + max(
+            rope_and_sdpa_scores, bf16_and_fp32_index_scores if ranks_keys else 0
+        )
+
+    def _hca_bytes(self, query_tokens: int, kv_len: int) -> float:
+        c = self.config
+        ratios = [r for r in c.compress_ratios if r != -2]
+        if not ratios:
+            return 0
+        rows = query_tokens * c.num_attention_heads
+        if wsdpa_prefill_route_active() or nax_sparse_attention_ready():
+            return 6 * rows * c.head_dim * self.dtype_size
+        pooled = kv_len // min(ratios)
+        hca_keys = c.sliding_window - 1 + query_tokens + pooled
+        return 2 * self.dtype_size * rows * hca_keys
+
+
 def make_prefill_memory_profile(
     config: Any,
     *,
     compute_dtype_size: float,
     wsdpa_dtype_supported: bool = False,
 ) -> PrefillMemoryProfile | None:
-    """Build the one model-specific prefill strategy currently required."""
+    """Build a model-specific prefill strategy when the uniform formulas fail."""
     model_type = str(_cfg_get(config, "model_type", "") or "")
+    if model_type == "ernie5_5_moe":
+        return _Ernie55PrefillMemoryProfile(config, float(compute_dtype_size))
+    if model_type.startswith("qwen4_exp"):
+        return _make_qwen4_exp_prefill_memory_profile(
+            config, compute_dtype_size=compute_dtype_size
+        )
+    if model_type.startswith("glm5_next"):
+        return _make_glm5_next_prefill_memory_profile(
+            config, compute_dtype_size=compute_dtype_size
+        )
+    if model_type.startswith("deepseek_v41"):
+        return _make_deepseek_v41_prefill_memory_profile(
+            config, compute_dtype_size=compute_dtype_size
+        )
     if not model_type.startswith("deepseek_v4"):
         return None
 
@@ -1297,16 +2074,34 @@ def collect_kv_layer_specs(
     except ImportError:
         return 0, [], 0
 
+    kv_types = (KVCache,)
+    list_types = (CacheList,)
+    try:
+        from mlx_vlm.models.cache import (
+            CacheList as VLMCacheList,
+        )
+        from mlx_vlm.models.cache import (
+            KVCache as VLMKVCache,
+        )
+    except ImportError:
+        pass  # Text-only distributed ranks do not require mlx-vlm.
+    else:
+        kv_types += (VLMKVCache,)
+        list_types += (VLMCacheList,)
+
     full = 0
     arrays = 0
     windows: Counter[int] = Counter()
 
     def _walk(c: Any) -> None:
         nonlocal full, arrays
-        if type(c) is KVCache or type(c).__name__ in _FULL_KV_CACHE_CLASS_NAMES:
+        if (
+            type(c) in kv_types
+            or type(c).__name__ in _FULL_KV_CACHE_CLASS_NAMES
+        ):
             full += 1
             return
-        if isinstance(c, CacheList):
+        if isinstance(c, list_types):
             for inner in c.caches:
                 _walk(inner)
             return
@@ -1373,10 +2168,16 @@ def estimate_qwen4_exp_kv_bytes_per_token(
     return float(qsa_layers * per_layer)
 
 
+# Per-layer caches that hold recurrent state instead of attention KV.
+_STATE_ONLY_CACHE_TYPES = frozenset({"ArraysCache", "MambaCache", "SizedArraysCache"})
+
+
 def estimate_mla_kv_bytes_per_token(
     config: Any,
     cache_list: Any,
     dtype_size: float,
+    *,
+    latent_kv_cache: bool = False,
 ) -> float | None:
     """Estimate exact resident KV bytes/token for MLA-style caches.
 
@@ -1387,6 +2188,10 @@ def estimate_mla_kv_bytes_per_token(
     ``index_head_dim`` key per token, while GLM-5.3 pools those keys by the
     cache's compression ratio. Falling back to the standard uniform KV formula
     over-counts these models by more than an order of magnitude.
+
+    ``latent_kv_cache`` marks absorbed MLA (DeepSeek-V3, Kimi, GLM-4.7-Flash,
+    ...), which stores the latent and RoPE key in a plain KVCache per layer.
+    Expanded MLA (DeepSeek-V2, MiniCPM3) stores full K/V there instead.
     """
     kv_lora_rank = _cfg_get(config, "kv_lora_rank")
     rope_dim = _cfg_get(config, "qk_rope_head_dim")
@@ -1402,6 +2207,11 @@ def estimate_mla_kv_bytes_per_token(
         for layer_cache in cache_list:
             caches = getattr(layer_cache, "caches", None)
             if caches is None:
+                if (
+                    latent_kv_cache
+                    and type(layer_cache).__name__ not in _STATE_ONLY_CACHE_TYPES
+                ):
+                    main_cache_layers += 1
                 continue
             n_caches = len(caches)
             if n_caches >= 1:
@@ -1430,7 +2240,7 @@ def estimate_mla_kv_bytes_per_token(
 
 
 def _ane_prefill_transient_bytes(model: Any) -> int:
-    """ANE prefill I/O surface bytes for ``model``, 0 when not attached.
+    """ANE prefill program weight bytes for ``model``, 0 when not attached.
 
     Defensive: the ANE patch is optional at runtime, so any import or lookup
     failure leaves the KV+SDPA estimate unchanged (issue #2841).
@@ -1443,13 +2253,20 @@ def _ane_prefill_transient_bytes(model: Any) -> int:
         return 0
 
 
+def _prefill_scratch_requirements(model: object) -> tuple[int, int]:
+    language_model = getattr(model, "_language_model", None)
+    return (
+        getattr(language_model, "_omlx_prefill_scratch_bytes", 0),
+        getattr(language_model, "_omlx_prefill_scratch_min_tokens", 1),
+    )
+
+
 def set_model_info_from_model(monitor: "MemoryMonitor", model: Any) -> None:
     """Populate ``monitor`` with KV/SDPA dims read from an mlx-lm ``model``.
 
-    The engine-agnostic baseline used by engines that bypass the
-    ``Scheduler`` (currently ``DFlashEngine``'s primary speculative path) so
-    they can run the same prefill-peak estimate the scheduler-driven engines
-    get. Best-effort: on any extraction failure the monitor is left dim-less
+    The engine-agnostic baseline used by guards outside the ``Scheduler``
+    (the cluster rank guard) so they can run the same prefill-peak estimate
+    the scheduler-driven engines get. Best-effort: on any extraction failure the monitor is left dim-less
     and ``estimate_prefill_peak_bytes`` returns 0, making the guard a no-op
     rather than raising spuriously.
 
@@ -1521,8 +2338,8 @@ def set_model_info_from_model(monitor: "MemoryMonitor", model: Any) -> None:
         )
 
         # Classify layer cache types for hybrid models. Mirrors
-        # Scheduler._set_model_info_for_monitor via the shared helper so the
-        # DFlash guard and the scheduler guard price the same layer groups.
+        # Scheduler._set_model_info_for_monitor via the shared helper so both
+        # guards price the same layer groups.
         cache_list = None
         num_kv_cache_layers = num_layers
         rotating_layer_specs: list[tuple[int, int]] = []
@@ -1600,8 +2417,8 @@ def raise_if_prefill_exceeds(
     push memory past ``hard_limit_bytes``.
 
     The shared front-door guard, taking token counts + watermarks directly so
-    an engine without a ``Scheduler`` (``DFlashEngine``) enforces with the
-    same math ``Scheduler.preflight_or_raise`` uses. No-op when the guard is
+    a guard without a ``Scheduler`` (the cluster rank guard) enforces with
+    the same math ``Scheduler.preflight_or_raise`` uses. No-op when the guard is
     disabled, no limit is set, the monitor is missing, or the request fits.
     The caller supplies ``current_usage_bytes`` so HTTP/event-loop preflight
     paths can use cached executor telemetry plus physical footprint without
@@ -1610,11 +2427,10 @@ def raise_if_prefill_exceeds(
 
     ``cached_tokens`` means prompt KV *already resident in current memory*
     (e.g. the scheduler's paged prefix cache) — not merely "tokens that hit
-    a cache". A cache whose hits re-allocate KV (DFlash prefix snapshots)
-    must pass 0.
+    a cache". A cache whose hits re-allocate KV must pass 0.
 
     The component ceilings are optional: callers that receive the
-    enforcer's breakdown (the DFlash prefill guard) pass them so the
+    enforcer's breakdown pass them so the
     rejection names the binding constraint the same way the scheduler's
     does. Callers that do not fall back to generic advice.
     """

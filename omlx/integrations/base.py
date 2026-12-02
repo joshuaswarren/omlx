@@ -7,8 +7,22 @@ import os
 import shutil
 import sys
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
+
+import requests
+
+
+def bracket_host(host: str) -> str:
+    """Return ``host`` in URL-authority form, bracketing bare IPv6 literals.
+
+    ``http://::1:8000`` is not a valid URL (requests rejects it with
+    InvalidURL); the RFC 3986 form is ``http://[::1]:8000``. IPv4 literals,
+    hostnames, and already-bracketed literals pass through unchanged.
+    """
+    if ":" in host and not host.startswith("["):
+        return f"[{host}]"
+    return host
 
 
 @dataclass(frozen=True)
@@ -19,6 +33,8 @@ class IntegrationContext:
     port: int
     api_key: str = ""
     model: str = ""
+    # Server default model from /health, for tools that need a starting model.
+    default_model: str = ""
     opus_model: str | None = None
     sonnet_model: str | None = None
     haiku_model: str | None = None
@@ -29,10 +45,15 @@ class IntegrationContext:
     tools_profile: str = "coding"
     extra_args: tuple[str, ...] = ()
     cross_session: bool = False
+    # Per-model status/capacity map the launcher pre-fetched from
+    # GET /v1/models/status (keys: model id and model_alias). Integrations
+    # read it instead of fetching the status again themselves; empty for
+    # direct constructions.
+    models_status_map: dict[str, dict] = field(default_factory=dict)
 
     @property
     def base_url(self) -> str:
-        return f"http://{self.host}:{self.port}"
+        return f"http://{bracket_host(self.host)}:{self.port}"
 
     @property
     def openai_base_url(self) -> str:
@@ -47,6 +68,60 @@ class IntegrationContext:
         return self.model_type == "vlm"
 
 
+def chat_models(
+    ctx: IntegrationContext, *, prefer_public_inventory: bool = False
+) -> dict[str, dict]:
+    """Return served chat models and their metadata, in server order."""
+    # An aliased model sits under both keys; list its display id once.
+    status_models = {
+        info.get("model_alias") or model_id: info
+        for model_id, info in ctx.models_status_map.items()
+    }
+    models = status_models
+    if not models and ctx.model:
+        models = {ctx.model: ctx.models_status_map.get(ctx.model, {})}
+    if prefer_public_inventory or not status_models:
+        # Status needs a key that /v1/models may not (e.g. under
+        # allow_unauthenticated_inference), so ask for the inventory once.
+        headers = {"Authorization": f"Bearer {ctx.auth_token}"} if ctx.api_key else {}
+        try:
+            resp = requests.get(f"{ctx.base_url}/v1/models", headers=headers, timeout=5)
+            resp.raise_for_status()
+            public_models = {}
+            for model in resp.json().get("data", []):
+                if not model.get("id") or model.get("model_type") not in (
+                    "llm",
+                    "vlm",
+                    None,
+                ):
+                    continue
+                model_id = model["id"]
+                info = {**model, **status_models.get(model_id, {})}
+                if info.get("max_context_window") is None:
+                    info["max_context_window"] = model.get("max_model_len")
+                public_models[model_id] = info
+            if prefer_public_inventory or public_models:
+                models = public_models
+        except Exception:
+            pass
+
+    chat: dict[str, dict] = {}
+    for model_id, info in models.items():
+        # Records without a type (no status metadata) stay in.
+        if info.get("is_hidden"):
+            continue
+        model_type = info.get("model_type") or None
+        if model_type and model_type not in ("llm", "vlm"):
+            continue
+        chat[model_id] = info
+    return chat
+
+
+def chat_model_ids(ctx: IntegrationContext) -> list[str]:
+    """Return the served chat model ids, in server order."""
+    return list(chat_models(ctx))
+
+
 @dataclass
 class Integration:
     """Base integration definition."""
@@ -56,6 +131,12 @@ class Integration:
     type: str  # "env_var" or "config_file"
     install_check: str  # binary name to check with `which`
     install_hint: str  # installation instructions
+
+    # Whether `omlx launch <tool>` must interactively pick a model. Tools
+    # that configure one model into their config need a pick; tools that
+    # register the server's whole model catalog (dsh, Codex) do not, and resolve
+    # their optional default from `--model` / the saved per-tool setting.
+    requires_model_selection: bool = True
 
     def get_command(self, ctx: IntegrationContext) -> str:
         """Generate the command string for clipboard/display."""
@@ -174,23 +255,47 @@ class Integration:
                 print("Creating new config file.")
                 existing = {}
 
-            # Create timestamped backup
-            timestamp = int(time.time())
-            backup = config_path.with_suffix(f".{timestamp}.bak")
-            try:
-                shutil.copy2(config_path, backup)
-                print(f"Backup: {backup}")
-            except OSError as e:
-                print(f"Warning: could not create backup: {e}")
-
         updater(existing)
 
-        config_path.parent.mkdir(parents=True, exist_ok=True)
-        config_path.write_text(
-            json.dumps(existing, indent=2, ensure_ascii=False) + "\n",
-            encoding="utf-8",
-        )
-        print(f"Config written: {config_path}")
+        payload = json.dumps(existing, indent=2, ensure_ascii=False) + "\n"
+        backup_then_write(config_path, payload)
+
+
+def backup_then_write(
+    path: Path,
+    text: str,
+    *,
+    failure: str = "could not create backup",
+    note: str = "Config written",
+    mode: int | None = None,
+) -> None:
+    """Back up an existing config, then write ``text`` over it.
+
+    Best effort: a config that cannot be backed up is still written, and a
+    failed copy only earns a warning. ``mode`` applies only when the file
+    is created.
+    """
+    if path.exists():
+        backup = path.with_suffix(f".{int(time.time())}.bak")
+        try:
+            shutil.copy2(path, backup)
+            print(f"Backup: {backup}")
+        except OSError as e:
+            print(f"Warning: {failure}: {e}")
+
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if mode is not None:
+        try:
+            fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, mode)
+        except FileExistsError:
+            # Existing file: write in place and keep its mode.
+            path.write_text(text, encoding="utf-8")
+        else:
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                f.write(text)
+    else:
+        path.write_text(text, encoding="utf-8")
+    print(f"{note}: {path}")
 
 
 def _select_model_curses(models_info: list[dict], tool_name: str) -> str:

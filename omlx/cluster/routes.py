@@ -5,9 +5,8 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
-import hmac
-import ipaddress
 import json
+import logging
 import re
 import secrets
 import subprocess
@@ -15,13 +14,11 @@ import sys
 import threading
 import time
 from dataclasses import asdict, replace
-from datetime import UTC, datetime
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Literal
 
-from fastapi import APIRouter, Header, HTTPException, Query, Response
-from fastapi.responses import PlainTextResponse
+from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, ConfigDict, Field
 
 from ..exceptions import ModelBusyError, ModelNotFoundError
@@ -37,34 +34,29 @@ from .autoconfigure import (
     preflight_issues,
     tp_groups_spanning_slow_links,
 )
+from .backends import (
+    members_from_host_records,
+    select_cluster_backend,
+)
 from .catalogue import ModelFit, assess_model, catalogue_for_cluster
-from .collective import (
-    CollectiveSmokeError,
-    run_local_collective_smoke,
-    run_local_pipeline_smoke,
+from .deployment import (
+    ClusterDeployment,
+    ClusterHost,
+    validate_model_path_map,
+    validate_ssh_target,
 )
-from .deployment import ClusterDeployment, ClusterHost, validate_ssh_target
-from .discovery import (
-    discover_all_peers,
-    record_peer_transports,
-    verify_pairing_token,
-)
-from .enrollment import EnrolledNode, EnrollmentError, get_cluster_enrollment
-from .guidance import explain
-from .incidents import Severity, get_cluster_incidents
 from .launch import (
-    CudaFabricProbeHost,
     DistributedLaunchError,
+    DistributedTeardownError,
     preflight_remote_hosts,
     probe_remote_admission_ceiling,
     probe_remote_host,
     run_cluster_performance_probe,
-    run_cuda_fabric_probe,
+    stop_deployment_processes,
 )
 from .liveness import (
     PeerLostError,
     check_peers,
-    describe_failure,
     raise_if_peer_lost,
 )
 from .model_inventory import (
@@ -79,21 +71,33 @@ from .performance import (
 )
 from .planner import (
     LOCAL_NODE,
+    ModelLayout,
     NodeBudget,
     PlanningError,
     ShardPlan,
     complete_model_layout,
     plan_hybrid,
+    plan_proportional_pipeline,
     plan_unequal_pipeline,
     remote_model_layout,
     synthetic_model_layout,
+    tensor_split_from_dict,
+    tensor_split_to_dict,
+    with_mtp_head,
 )
-from .probe import collect_cluster_status
-from .registry import get_cluster_registry
+from .registry import get_cluster_registry, get_device_registry
+from .identity import get_node_identity
+from .replan import (
+    hosts_from_deployment,
+    nodes_from_deployment,
+    placement_view,
+    summarize_deployment,
+)
 from .runtime import read_runtime_markers
 from .staging import (
     DEFAULT_REMOTE_PYTHON,
     InsufficientDiskError,
+    fabric_transfer_address,
     home_relative_model_path,
     index_shards,
     model_staging_inventory,
@@ -105,140 +109,20 @@ from .staging import (
     stage_manifest,
 )
 from .strategy_benchmarks import get_strategy_benchmark_store
-from .supervisor import run_worker_smoke
 from .transport import (
-    LinkAuthorizationCancelledError,
-    LinkSetupError,
-    assess_link,
-    configure_link,
     detect_cluster_transports,
+    link_warnings,
     probe_host_interfaces,
     resolve_link_addresses,
     verify_link_reachability,
 )
-from .worker_bundle import (
-    build_cuda_join_command,
-    cuda_bootstrap_program,
-    worker_source_bundle,
-    worker_source_digest,
-)
+
+logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/admin/api/cluster", tags=["cluster"])
-join_router = APIRouter(prefix="/cluster/join", tags=["cluster-enrollment"])
 
 _get_engine_pool: Any | None = None
-
-
-class ClusterPairingTokenRequest(BaseModel):
-    shared_secret: str = Field(min_length=16, max_length=256)
-
-
-class ClusterPairingTokenVerificationRequest(ClusterPairingTokenRequest):
-    token: str = Field(min_length=1, max_length=16 * 1024)
-
-
-class ClusterKeyExchangeTokenRequest(ClusterPairingTokenRequest):
-    node_id: str = Field(min_length=1, max_length=255)
-
-
-class ClusterKeyExchangeRequest(ClusterPairingTokenRequest):
-    exchange_token: str = Field(min_length=1, max_length=64 * 1024)
-
-
-class ClusterJoinKeyRequest(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-
-    controller_ip: str = Field(min_length=2, max_length=64)
-    controller_port: int = Field(ge=1, le=65535)
-    scheme: Literal["http", "https"] = "http"
-    ttl_seconds: int = Field(default=1800, ge=30, le=1800)
-
-
-class ClusterWorkerClaimRequest(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-
-    node_id: str = Field(pattern=r"^[A-Za-z0-9._-]{1,255}$")
-    hostname: str = Field(pattern=r"^[A-Za-z0-9._-]{1,255}$")
-    ssh_user: str = Field(pattern=r"^[A-Za-z_][A-Za-z0-9_-]{0,63}$")
-    ssh_port: int = Field(default=22, ge=1, le=65535)
-    addresses: list[str] = Field(min_length=1, max_length=8)
-    accelerator: Literal["cuda"]
-    platform: str = Field(min_length=1, max_length=255)
-
-
-class ClusterWorkerCompleteRequest(ClusterWorkerClaimRequest):
-    python_executable: str = Field(
-        pattern=r"^/[A-Za-z0-9._/+:-]{1,1023}$",
-    )
-    source_digest: str = Field(pattern=r"^[a-f0-9]{64}$")
-    ssh_host_public_key: str = Field(min_length=32, max_length=8192)
-    ssh_host_fingerprint: str = Field(
-        pattern=r"^SHA256:[A-Za-z0-9+/]{40,64}$"
-    )
-    runtime: dict[str, str] = Field(default_factory=dict, max_length=16)
-
-
-def _join_bearer(authorization: str | None) -> str:
-    prefix = "Bearer "
-    if (
-        not isinstance(authorization, str)
-        or not authorization.startswith(prefix)
-        or not 32 <= len(authorization.removeprefix(prefix)) <= 512
-    ):
-        raise HTTPException(status_code=401, detail="invalid enrollment credential")
-    token = authorization.removeprefix(prefix)
-    if token != token.strip() or any(char.isspace() for char in token):
-        raise HTTPException(status_code=401, detail="invalid enrollment credential")
-    return token
-
-
-def _join_addresses(values: list[str]) -> tuple[str, ...]:
-    addresses: list[str] = []
-    for value in values:
-        try:
-            address = ipaddress.ip_address(value)
-        except ValueError as exc:
-            raise HTTPException(status_code=400, detail="invalid worker IP address") from exc
-        if address.is_unspecified or address.is_multicast or address.is_loopback:
-            raise HTTPException(status_code=400, detail="worker IP must be LAN-reachable")
-        if address.version != 4 or not (address.is_private or address.is_link_local):
-            raise HTTPException(
-                status_code=400,
-                detail="worker must use a private or link-local IPv4 address",
-            )
-        normalized = str(address)
-        if normalized not in addresses:
-            addresses.append(normalized)
-    return tuple(addresses)
-
-
-def _controller_url(request: ClusterJoinKeyRequest) -> str:
-    try:
-        address = ipaddress.ip_address(request.controller_ip)
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail="controller must be a literal IP") from exc
-    if (
-        address.version != 4
-        or address.is_unspecified
-        or address.is_multicast
-        or address.is_loopback
-        or not (address.is_private or address.is_link_local)
-    ):
-        raise HTTPException(status_code=400, detail="controller must use a local IP")
-    return f"{request.scheme}://{address}:{request.controller_port}"
-
-
-def _validated_ssh_targets(hosts: str) -> list[str]:
-    """Parse and validate comma-separated SSH destinations from a query."""
-
-    try:
-        return [
-            validate_ssh_target(item.strip())
-            for item in hosts.split(",")
-            if item.strip()
-        ]
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
+_get_settings_manager: Any | None = None
 
 
 def inspect_safetensors_layout(model_path: str | Path):
@@ -252,11 +136,63 @@ def inspect_safetensors_layout(model_path: str | Path):
     return complete_model_layout(model_path)
 
 
-def set_cluster_getters(engine_pool_getter: Any) -> None:
+def set_cluster_getters(
+    engine_pool_getter: Any, settings_manager_getter: Any | None = None
+) -> None:
     """Inject server-owned dependencies without importing ``omlx.server``."""
 
-    global _get_engine_pool
+    global _get_engine_pool, _get_settings_manager
     _get_engine_pool = engine_pool_getter
+    _get_settings_manager = settings_manager_getter
+
+
+def _saved_model_settings(model_path: str) -> Any:
+    """The coordinator's saved settings for this model, if any."""
+
+    manager = _get_settings_manager() if _get_settings_manager else None
+    if manager is None or _get_engine_pool is None:
+        return None
+    target = Path(model_path).expanduser().resolve()
+    for item in engine_pool_model_inventory(_engine_pool()):
+        if Path(item["model_path"]).expanduser().resolve() != target:
+            continue
+        if not manager.has_settings(item["id"]):
+            return None
+        return manager.get_settings(item["id"])
+    return None
+
+
+def _saved_lightning_mtp(model_path: str) -> bool | None:
+    """The coordinator's saved Lightning MTP setting for this model, if any."""
+
+    settings = _saved_model_settings(model_path)
+    return None if settings is None else bool(settings.mtp_enabled)
+
+
+def _saved_engram_ssd_offload(model_path: str | None) -> bool:
+    """Whether the saved settings keep DeepSeek V4.1 Engram tables on SSD."""
+
+    settings = _saved_model_settings(model_path) if model_path else None
+    return bool(getattr(settings, "deepseek_v41_engram_ssd_offload", False))
+
+
+def _cluster_mtp(
+    requested: bool | None, model: ModelLayout, model_path: str | None
+) -> bool:
+    """Whether a new plan budgets the Lightning MTP head on rank zero.
+
+    Unset follows the model like a single Mac does: a checkpoint with a head
+    starts with MTP on unless its saved settings turned it off.
+    """
+
+    if requested is not None:
+        if requested:
+            with_mtp_head(model)
+        return requested
+    if model.mtp_weight_bytes <= 0:
+        return False
+    saved = _saved_lightning_mtp(model_path) if model_path else None
+    return saved is not False
 
 
 def _engine_pool() -> Any:
@@ -336,42 +272,6 @@ def _redact_diagnostic(value: Any, *, field: str = "", depth: int = 0) -> Any:
     return str(value)[:4096]
 
 
-def _record_cluster_incident(
-    severity: Severity,
-    state_code: str,
-    message: str,
-    *,
-    source: str = "coordinator",
-    job_id: str | None = None,
-    deployment_id: str | None = None,
-) -> None:
-    """Best-effort incident funnel for the routes layer.
-
-    Failure paths call this immediately before re-raising, so nothing here may
-    mask the original error: an unconfigured store (worker-only installs,
-    bare test apps) or a failed save is swallowed. The message is redacted at
-    record time so the stored copy is already safe to serve.
-    """
-
-    try:
-        store = get_cluster_incidents()
-    except RuntimeError:
-        return
-    redacted = str(_redact_diagnostic(str(message)))
-    try:
-        store.record(
-            severity,
-            source,
-            state_code,
-            redacted,
-            guidance_code=explain(redacted).code,
-            job_id=job_id,
-            deployment_id=deployment_id,
-        )
-    except Exception:  # noqa: BLE001 - logging must never outrank the failure
-        return
-
-
 class ClusterPlanNodeRequest(BaseModel):
     """One rank-ordered memory budget supplied by the admin UI."""
 
@@ -391,19 +291,8 @@ class ClusterPlanNodeRequest(BaseModel):
     # "headless" or "workstation" — decides how much is held back for the
     # person using this Mac. See omlx/cluster/node_role.py.
     role: str = Field(default="headless", max_length=32)
-    memory_guard_tier: Literal["safe", "balanced", "aggressive", "custom"] = (
-        "balanced"
-    )
+    memory_guard_tier: Literal["safe", "balanced", "aggressive", "custom"] = "balanced"
     performance: dict[str, Any] | None = None
-    accelerator: Literal["metal", "cuda", "cpu"] | None = None
-    fabric_kind: str | None = Field(default=None, max_length=64)
-    fabric_group_id: str | None = Field(
-        default=None,
-        min_length=1,
-        max_length=64,
-        pattern=r"^[A-Za-z0-9][A-Za-z0-9_.:-]*$",
-    )
-    fabric_verified: bool = False
 
 
 class ClusterPlanRequest(BaseModel):
@@ -413,17 +302,28 @@ class ClusterPlanRequest(BaseModel):
     # SSH target of the Mac that owns the complete model. Empty/local keeps
     # planning on the coordinator; a peer source is measured on that peer.
     model_source: str | None = Field(default=None, max_length=255)
-    # Interpreter reported by the source node's live probe. macOS and Linux
-    # installations do not share a filesystem layout, so the coordinator's
+    # Interpreter reported by the source node's live probe. App and source
+    # installs do not share a filesystem layout, so the coordinator's
     # executable must never be assumed to exist on a remote model owner.
     model_source_python: str | None = Field(default=None, max_length=4096)
     model_size_bytes: int | None = Field(default=None, gt=0)
     layer_count: int = Field(default=80, gt=0, le=2048)
     nodes: list[ClusterPlanNodeRequest] = Field(min_length=1, max_length=64)
     execution_profile: Literal["interactive", "balanced", "throughput"] = "balanced"
+    # "balanced" runs the bottleneck-minimizing DP planner; "proportional"
+    # splits layers ∝ usable RAM with largest-remainder rounding (exo-style).
+    allocation: Literal["balanced", "proportional"] = "balanced"
     pipeline_microbatch_size: int | None = Field(default=None, gt=0, le=256)
     tensor_parallel_size: int = Field(default=1, ge=1, le=64)
     target_context_tokens: int = Field(default=8192, ge=1, le=1_048_576)
+    # Optional node_id → absolute model path on that node. Empty
+    # keeps the legacy same-absolute-path-on-every-node behavior.
+    path_map: dict[str, str] | None = Field(default=None, max_length=64)
+    # Lightning MTP: reserve the draft head on rank zero.
+    mtp: bool = False
+    # DeepSeek V4.1 shares per rank, {"attention": [...], "experts": [...]}.
+    # None splits evenly when that fits, otherwise by each node's memory.
+    tensor_split: dict[str, list[int]] | None = Field(default=None, max_length=2)
 
 
 class ClusterHostRequest(BaseModel):
@@ -464,13 +364,19 @@ class ClusterDeploymentRequest(BaseModel):
     hosts: list[ClusterHostRequest] = Field(min_length=2, max_length=64)
     preflight: Literal[True] = True
     execution_profile: Literal["interactive", "balanced", "throughput"] = "balanced"
+    allocation: Literal["balanced", "proportional"] = "balanced"
     auto_tune: bool = True
     sampling_rank_only: bool = True
     async_overlap: bool = True
     cache_affinity: bool = True
+    prompt_cache_ssd: bool = True
+    prompt_cache_ssd_max_bytes: int = Field(default=20 * 1024**3, gt=0)
     max_kv_size: int | None = Field(default=None, gt=0)
     ring_connections_per_ip: int | None = Field(default=None, ge=1, le=32)
     tensor_parallel_size: int = Field(default=1, ge=1, le=64)
+    # DeepSeek V4.1 shares per rank, {"attention": [...], "experts": [...]}.
+    # None splits evenly when that fits, otherwise by each node's memory.
+    tensor_split: dict[str, list[int]] | None = Field(default=None, max_length=2)
     target_context_tokens: int = Field(default=8192, ge=1, le=1_048_576)
     # ``placement_signature`` from the /plan response the user was shown. The
     # server refuses to activate anything else, which is the only
@@ -479,6 +385,10 @@ class ClusterDeploymentRequest(BaseModel):
     # one dropped the role and the split cap without saying so. Activation is a
     # GUI workflow: callers must preview and name the placement they approve.
     approved_placement: str = Field(min_length=16, max_length=64)
+    # node_id → absolute model path on that node. Nodes not listed load
+    # ``model_path``, the shared path.
+    path_map: dict[str, str] | None = Field(default=None, max_length=64)
+    mtp: bool = False
 
 
 class ClusterPeerProbeRequest(BaseModel):
@@ -486,31 +396,6 @@ class ClusterPeerProbeRequest(BaseModel):
 
     ssh: str = Field(min_length=1, max_length=255)
     route_to: str | None = Field(default=None, max_length=64)
-
-
-class ClusterCudaFabricMemberRequest(BaseModel):
-    """One dashboard-selected CUDA worker in a proposed direct-link pair."""
-
-    model_config = ConfigDict(extra="forbid")
-
-    node_id: str = Field(min_length=1, max_length=128)
-    ssh: str = Field(min_length=1, max_length=255)
-
-
-class ClusterCudaFabricVerifyRequest(BaseModel):
-    """A bounded two-worker NCCL verification started from the dashboard."""
-
-    model_config = ConfigDict(extra="forbid")
-
-    hosts: list[ClusterCudaFabricMemberRequest] = Field(min_length=2, max_length=2)
-
-
-class ClusterLinkSetupRequest(BaseModel):
-    """One pair in the detected fabric; no command text crosses the API."""
-
-    model_config = ConfigDict(extra="forbid")
-
-    hosts: list[str] = Field(min_length=2, max_length=2)
 
 
 def _reserve_bytes_for(node: ClusterPlanNodeRequest) -> int:
@@ -587,47 +472,6 @@ def _node_budgets(
     return budgets
 
 
-def _coalesce_verified_cuda_groups(
-    host_order: list[str],
-    hosts: list[ClusterHostRequest],
-    nodes: list[ClusterPlanNodeRequest],
-) -> list[str]:
-    """Keep a verified two-worker CUDA fabric adjacent in the outer Ring."""
-
-    node_by_id = {node.node_id.strip(): node for node in nodes}
-    group_by_ssh: dict[str, str] = {}
-    members_by_group: dict[str, list[str]] = {}
-    for host in hosts:
-        node = node_by_id.get(host.node_id.strip())
-        if (
-            node is None
-            or node.accelerator != "cuda"
-            or not node.fabric_verified
-            or not node.fabric_group_id
-        ):
-            continue
-        group = node.fabric_group_id
-        group_by_ssh[host.ssh] = group
-        members_by_group.setdefault(group, []).append(host.ssh)
-    eligible = {
-        group: set(members)
-        for group, members in members_by_group.items()
-        if len(set(members)) == 2
-    }
-    ordered: list[str] = []
-    emitted: set[str] = set()
-    for ssh in host_order:
-        group = group_by_ssh.get(ssh)
-        if group not in eligible:
-            ordered.append(ssh)
-            continue
-        if group in emitted:
-            continue
-        ordered.extend(item for item in host_order if item in eligible[group])
-        emitted.add(group)
-    return ordered
-
-
 def _model_and_nodes(request: ClusterPlanRequest):
     """Resolve the request's model layout and rank-ordered node budgets."""
 
@@ -682,6 +526,7 @@ _PLACEMENT_FIELDS = (
     "memory_guard_tier",
     "tensor_parallel_rank",
     "tensor_parallel_size",
+    "tensor_parallel_split",
 )
 
 
@@ -699,7 +544,14 @@ def _placement_rows(plan: dict[str, Any]) -> list[dict[str, Any]]:
 def _placement_signature(plan: dict[str, Any]) -> str:
     """Identity of the plan a user approves, stable across cosmetic re-planning."""
 
-    payload = json.dumps(_placement_rows(plan), sort_keys=True, separators=(",", ":"))
+    rows: Any = _placement_rows(plan)
+    # A per-node path override changes what actually runs, so it is part of
+    # what the user approves. Folded in only when present, keeping signatures
+    # byte-identical to the legacy format for shared-path deployments.
+    path_map = plan.get("path_map")
+    if path_map:
+        rows = {"rows": rows, "path_map": path_map}
+    payload = json.dumps(rows, sort_keys=True, separators=(",", ":"))
     return hashlib.sha256(payload.encode()).hexdigest()[:16]
 
 
@@ -710,7 +562,7 @@ def _plan_with_signature(plan: dict[str, Any]) -> dict[str, Any]:
 
 
 def _gib(value: Any) -> str:
-    return f"{int(value or 0) / 1024**3:.1f} GiB"
+    return f"{int(value or 0) / 1024**3:.1f} GB"
 
 
 def _describe_placement(plan: dict[str, Any]) -> str:
@@ -772,6 +624,18 @@ def _plan_changes(approved: dict[str, Any], launched: dict[str, Any]) -> dict[st
     }
 
 
+def _tensor_split_arg(value: dict[str, list[int]] | None) -> Any:
+    """``plan_hybrid``'s ``tensor_split`` for a request's optional override."""
+
+    if not value:
+        return "auto"
+    try:
+        tensor_split_from_dict(value)
+    except ValueError as exc:
+        raise PlanningError(str(exc)) from exc
+    return value
+
+
 def _create_cluster_plan(request: ClusterPlanRequest):
     if (
         request.tensor_parallel_size > 1
@@ -800,9 +664,21 @@ def _create_cluster_plan(request: ClusterPlanRequest):
                 f"across {len(nodes)} Macs."
             )
         raise PlanningError(detail)
+    path_map = validate_model_path_map(
+        request.path_map,
+        tuple(node.node_id.strip() for node in request.nodes),
+    )
+    pipeline_model = with_mtp_head(model) if request.mtp else model
+    head_bytes = model.mtp_weight_bytes if request.mtp else 0
+    engram_ssd_offload = _saved_engram_ssd_offload(request.model_path)
     defaults = execution_profile(request.execution_profile)
     if request.tensor_parallel_size > 1:
-        return plan_hybrid(
+        if request.allocation != "balanced":
+            raise PlanningError(
+                "RAM-proportional allocation is a pipeline-only rule; tensor "
+                "parallelism uses the hybrid planner (allocation='balanced')"
+            )
+        plan = plan_hybrid(
             model,
             nodes,
             tensor_parallel_size=request.tensor_parallel_size,
@@ -811,21 +687,43 @@ def _create_cluster_plan(request: ClusterPlanRequest):
                 request.pipeline_microbatch_size or defaults.pipeline_microbatch_size
             ),
             context_tokens=request.target_context_tokens,
+            head_rank_extra_bytes=head_bytes,
+            tensor_split=_tensor_split_arg(request.tensor_split),
         )
-    return plan_unequal_pipeline(
-        model,
-        nodes,
-        workload_profile=request.execution_profile,
-        microbatch_size=(
-            request.pipeline_microbatch_size or defaults.pipeline_microbatch_size
-        ),
-        context_tokens=request.target_context_tokens,
-    )
+    elif request.allocation == "proportional":
+        plan = plan_proportional_pipeline(
+            pipeline_model,
+            nodes,
+            workload_profile=request.execution_profile,
+            microbatch_size=(
+                request.pipeline_microbatch_size or defaults.pipeline_microbatch_size
+            ),
+            context_tokens=request.target_context_tokens,
+            engram_ssd_offload=engram_ssd_offload,
+        )
+    else:
+        plan = plan_unequal_pipeline(
+            pipeline_model,
+            nodes,
+            workload_profile=request.execution_profile,
+            microbatch_size=(
+                request.pipeline_microbatch_size or defaults.pipeline_microbatch_size
+            ),
+            context_tokens=request.target_context_tokens,
+            engram_ssd_offload=engram_ssd_offload,
+        )
+    if path_map:
+        plan = replace(plan, path_map=path_map)
+    return plan
 
 
 class ClusterAutoconfigureRequest(BaseModel):
     """Everything one-click activation needs; the server decides the rest."""
 
+    model_config = ConfigDict(extra="forbid")
+
+    deployment_id: str | None = Field(default=None, max_length=128)
+    path_map: dict[str, str] | None = Field(default=None, max_length=64)
     model_path: str | None = Field(default=None, max_length=4096)
     model_source: str | None = Field(default=None, max_length=255)
     model_source_python: str | None = Field(default=None, max_length=4096)
@@ -847,9 +745,16 @@ class ClusterAutoconfigureRequest(BaseModel):
     sampling_rank_only: bool = True
     async_overlap: bool = True
     cache_affinity: bool = True
+    prompt_cache_ssd: bool = True
+    prompt_cache_ssd_max_bytes: int = Field(default=20 * 1024**3, gt=0)
     max_kv_size: int | None = Field(default=None, gt=0)
     ring_connections_per_ip: int | None = Field(default=None, ge=1, le=32)
     target_context_tokens: int = Field(default=8192, ge=1, le=1_048_576)
+    # None follows the checkpoint and the model's saved Lightning MTP setting.
+    mtp: bool | None = None
+    # DeepSeek V4.1 shares per rank, {"attention": [...], "experts": [...]}.
+    # None splits evenly when that fits, otherwise by each node's memory.
+    tensor_split: dict[str, list[int]] | None = Field(default=None, max_length=2)
 
 
 def _measured_link_profiles(
@@ -910,6 +815,7 @@ def _staging_for(
             source_python_executable=(
                 request.model_source_python or DEFAULT_REMOTE_PYTHON
             ),
+            **({"path_map": request.path_map} if request.path_map else {}),
         )
     except (ValueError, RuntimeError, OSError, subprocess.TimeoutExpired) as exc:
         return {"error": str(exc), "ready": False}
@@ -961,6 +867,11 @@ def _resolve_fabric(
         )
         for index, host in enumerate(hosts)
     ]
+    pairs = [
+        (source, peer)
+        for index, source in enumerate(hosts)
+        for peer in hosts[index + 1 :]
+    ]
     pair_links = [
         resolve_link_addresses(
             source,
@@ -968,9 +879,15 @@ def _resolve_fabric(
             probe=lambda target: interfaces[target],
             verify=verify_once,
         )
-        for index, source in enumerate(hosts)
-        for peer in hosts[index + 1 :]
+        for source, peer in pairs
     ]
+    warnings = list(
+        dict.fromkeys(
+            warning
+            for (source, peer), link in zip(pairs, pair_links)
+            for warning in link_warnings(interfaces[source], interfaces[peer], link)
+        )
+    )
     matrix = build_rdma_matrix([interfaces[host] for host in hosts])
     rdma = matrix.to_dict()
     unverified_rdma = next(
@@ -998,6 +915,9 @@ def _resolve_fabric(
     fell_back = bool(blocker) and proposed != "ring"
     if fell_back:
         reason = f"{reason}; falling back to the TCP ring because {blocker}"
+        warnings.append(
+            f"The cluster uses the TCP ring instead of JACCL, because {blocker}"
+        )
     elif blocker:
         reason = blocker
     backend = "ring" if blocker else proposed
@@ -1008,6 +928,7 @@ def _resolve_fabric(
         "backend_reason": reason,
         "blocker": blocker,
         "fell_back": fell_back,
+        "warnings": warnings,
         "link": (unresolved or links[0]).to_dict(),
         "rdma": rdma,
         "hosts": [
@@ -1022,29 +943,6 @@ def _resolve_fabric(
     }
 
 
-@router.get("/fabric")
-async def cluster_fabric(hosts: str = Query(...)):
-    """The addresses these Macs answer on, and the backend they allow.
-
-    Both are read rather than asked for. The address fields were the ones that
-    broke a launch, and a backend is a consequence of the cable rather than a
-    preference — so neither is a control the user has to get right.
-    """
-
-    host_list = _validated_ssh_targets(hosts)
-    if len(host_list) < 2:
-        raise HTTPException(
-            status_code=400, detail="a distributed cluster needs at least two hosts"
-        )
-    # A probe failure here is an unpaired or unreachable Mac, not a server
-    # fault. An unhandled raise became a scrubbed 500 that swallowed the SSH
-    # stderr the dashboard needs to explain pairing.
-    try:
-        return await asyncio.to_thread(_resolve_fabric, host_list)
-    except (OSError, RuntimeError, ValueError) as exc:
-        raise HTTPException(status_code=503, detail=str(exc)) from exc
-
-
 @router.post("/autoconfigure")
 async def cluster_autoconfigure(request: ClusterAutoconfigureRequest):
     """Build a complete cluster configuration from peers and a model.
@@ -1057,6 +955,13 @@ async def cluster_autoconfigure(request: ClusterAutoconfigureRequest):
     """
 
     _validate_cluster_hosts(request.hosts)
+    try:
+        path_map = validate_model_path_map(
+            request.path_map, tuple(node.node_id for node in request.nodes)
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    request = request.model_copy(update={"path_map": path_map})
 
     plan_request = ClusterPlanRequest(
         model_path=request.model_path,
@@ -1069,8 +974,10 @@ async def cluster_autoconfigure(request: ClusterAutoconfigureRequest):
     )
     try:
         model, nodes = _model_and_nodes(plan_request)
+        mtp = _cluster_mtp(request.mtp, model, request.model_path)
     except PlanningError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
+    engram_ssd_offload = _saved_engram_ssd_offload(request.model_path)
 
     transports: tuple[Any, ...] = ()
     transport_error: str | None = None
@@ -1083,7 +990,6 @@ async def cluster_autoconfigure(request: ClusterAutoconfigureRequest):
                 detect_cluster_transports, requested_host_order
             )
             transports = tuple(matrix.transports)
-            record_peer_transports(transports)
         except (RuntimeError, OSError) as exc:
             # A fabric we cannot probe is not a reason to refuse to configure —
             # it only means the choice is made without link information, which
@@ -1103,12 +1009,11 @@ async def cluster_autoconfigure(request: ClusterAutoconfigureRequest):
         except (OSError, RuntimeError, ValueError) as exc:
             fabric_error = str(exc)
     provisional_backend = (
-        str(fabric["backend"])
-        if fabric is not None
-        else choose_backend(transports)[0]
+        str(fabric["backend"]) if fabric is not None else choose_backend(transports)[0]
     )
     strategy_transports = transports
-    if provisional_backend == "ring" and transports:
+    # A resolved ring fabric is slow even when the transport probe failed.
+    if provisional_backend == "ring" and (transports or fabric is not None):
         strategy_transports = (SimpleNamespace(kind="ethernet"),)
 
     measurements = {}
@@ -1137,6 +1042,9 @@ async def cluster_autoconfigure(request: ClusterAutoconfigureRequest):
             measurements=measurements,
             workload_profile=request.execution_profile,
             context_tokens=request.target_context_tokens,
+            head_rank_extra_bytes=model.mtp_weight_bytes if mtp else 0,
+            engram_ssd_offload=engram_ssd_offload,
+            tensor_split=_tensor_split_arg(request.tensor_split),
         )
     except PlanningError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -1204,20 +1112,11 @@ async def cluster_autoconfigure(request: ClusterAutoconfigureRequest):
     )
     warnings.extend(placement.warnings)
     placed_host_order = list(placement.hosts or requested_host_order)
-    grouped_host_order = _coalesce_verified_cuda_groups(
-        placed_host_order,
-        list(request.hosts),
-        list(request.nodes),
-    )
-    if grouped_host_order != placed_host_order:
-        warnings.append(
-            "Verified ConnectX CUDA workers were kept adjacent in the outer Ring."
-        )
     ordered_hosts = list(request.hosts)
     ordered_request_nodes = list(request.nodes)
-    if grouped_host_order:
+    if placed_host_order:
         by_ssh = {host.ssh: host for host in request.hosts}
-        ordered_hosts = [by_ssh[ssh] for ssh in grouped_host_order if ssh in by_ssh]
+        ordered_hosts = [by_ssh[ssh] for ssh in placed_host_order if ssh in by_ssh]
         request_node_by_id = {node.node_id: node for node in request.nodes}
         budget_by_id = {node.node_id: node for node in nodes}
         ordered_request_nodes = [
@@ -1244,6 +1143,9 @@ async def cluster_autoconfigure(request: ClusterAutoconfigureRequest):
             tensor_parallel_size=choice.tensor_parallel_size,
             workload_profile=request.execution_profile,
             context_tokens=request.target_context_tokens,
+            head_rank_extra_bytes=model.mtp_weight_bytes if mtp else 0,
+            engram_ssd_offload=engram_ssd_offload,
+            tensor_split=_tensor_split_arg(request.tensor_split),
         )
         choice = replace(choice, plan=ordered_plan)
     for group in tp_groups_spanning_slow_links(
@@ -1279,6 +1181,7 @@ async def cluster_autoconfigure(request: ClusterAutoconfigureRequest):
     activation_hosts = [host.model_dump() for host in ordered_hosts]
     if fabric is not None:
         backend, backend_reason = fabric["backend"], fabric["backend_reason"]
+        warnings.extend(fabric.get("warnings", ()))
         if fabric["ok"]:
             for host, discovered in zip(activation_hosts, fabric["hosts"]):
                 host["ips"] = discovered["ips"]
@@ -1360,9 +1263,7 @@ async def cluster_autoconfigure(request: ClusterAutoconfigureRequest):
                 for profile in performance_probe.get("profiles", ())
             )
             if len(profiles) != len(profiled_request_nodes):
-                raise ValueError(
-                    "performance probe did not return every cluster rank"
-                )
+                raise ValueError("performance probe did not return every cluster rank")
             profile_by_node = {profile.node_id: profile for profile in profiles}
             profiled_request_nodes = [
                 node.model_copy(
@@ -1380,6 +1281,8 @@ async def cluster_autoconfigure(request: ClusterAutoconfigureRequest):
                 workload_profile=request.execution_profile,
                 microbatch_size=probe_execution.pipeline_microbatch_size,
                 context_tokens=request.target_context_tokens,
+                mtp=mtp,
+                engram_ssd_offload=engram_ssd_offload,
             )
             performance_changes = _plan_changes(
                 choice.plan.to_dict(),
@@ -1413,6 +1316,11 @@ async def cluster_autoconfigure(request: ClusterAutoconfigureRequest):
                 "Performance measurement was unavailable; using the safe "
                 f"memory-balanced split. {exc}"
             )
+
+    # Destination paths participate in the same placement signature checked
+    # by staging and activation; adding them only to activation yields 409.
+    if path_map:
+        choice = replace(choice, plan=replace(choice.plan, path_map=path_map))
 
     # stage_manifest probes peers with blocking SSH. Keep it off the FastAPI
     # event loop just like transport detection and preflight above.
@@ -1450,11 +1358,16 @@ async def cluster_autoconfigure(request: ClusterAutoconfigureRequest):
         # a fix the user can paste, and a sentence hides it.
         "preflight_issues": [asdict(issue) for issue in issues],
         "ready_to_activate": not issues and staging_ready and fabric_ready,
+        "ready_to_stage": not issues
+        and fabric_ready
+        and not bool((staging or {}).get("error")),
         "warnings": _redact_diagnostic(warnings),
         "transports": [transport.__dict__ for transport in transports],
         "plan": plan_payload,
         # Ready to POST straight to /deployments once the user approves.
         "activation": {
+            "deployment_id": request.deployment_id,
+            "path_map": request.path_map,
             "model_path": request.model_path,
             "model_source": request.model_source,
             "model_source_python": request.model_source_python,
@@ -1464,36 +1377,22 @@ async def cluster_autoconfigure(request: ClusterAutoconfigureRequest):
             "sampling_rank_only": request.sampling_rank_only,
             "async_overlap": request.async_overlap,
             "cache_affinity": request.cache_affinity,
+            "prompt_cache_ssd": request.prompt_cache_ssd,
+            "prompt_cache_ssd_max_bytes": request.prompt_cache_ssd_max_bytes,
             "max_kv_size": request.max_kv_size,
             "target_context_tokens": request.target_context_tokens,
             "ring_connections_per_ip": (
                 request.ring_connections_per_ip if backend == "ring" else None
             ),
+            "mtp": mtp,
             "tensor_parallel_size": choice.tensor_parallel_size,
+            "tensor_split": request.tensor_split,
             "nodes": [node.model_dump() for node in profiled_request_nodes],
             "hosts": activation_hosts,
             "preflight": True,
             "approved_placement": plan_payload["placement_signature"],
         },
     }
-
-
-class ClusterGuidanceRequest(BaseModel):
-    """A failure message the dashboard wants turned into next steps."""
-
-    message: str = Field(default="", max_length=4096)
-
-
-@router.post("/guidance")
-async def cluster_guidance(request: ClusterGuidanceRequest):
-    """Explain a cluster failure in terms a user can act on.
-
-    Kept as its own endpoint rather than folded into every error body: the
-    existing handlers return a plain string ``detail`` that callers and tests
-    already depend on, and an explanation is only ever needed after a failure.
-    """
-
-    return explain(request.message).to_dict()
 
 
 class ClusterStageRequest(BaseModel):
@@ -1506,13 +1405,6 @@ class ClusterStageRequest(BaseModel):
 _STAGING_JOBS: dict[str, dict[str, Any]] = {}
 _STAGING_JOBS_LOCK = threading.Lock()
 _MAX_STAGING_JOBS = 32
-
-# The coordinator narrates deaths: the first health poll that sees a
-# previously-healthy deployment report unhealthy records the incident, once
-# per transition rather than once per poll. In-memory is enough — after a
-# server restart the next healthy poll re-arms the transition.
-_PEER_HEALTH_LAST_HEALTHY: dict[str, bool] = {}
-_PEER_HEALTH_LOCK = threading.Lock()
 
 
 def _staging_job_snapshot(job_id: str) -> dict[str, Any] | None:
@@ -1583,21 +1475,31 @@ def _run_staging_job(
         # disk-space check). Resolve each peer's copy in its OWN home from the
         # portable ~-form.
         portable_model_path = home_relative_model_path(deployment.model)
+        source_entry = next(
+            (item for item in deployment.hosts if item.ssh == source_host), None
+        )
         failed_nodes: list[str] = []
         for host, assignment in zip(deployment.hosts, assignments):
+            # Files land at the node's path_map entry when one
+            # exists. Otherwise preserve the cross-account behavior by
+            # resolving the portable model path in the remote Mac's home.
+            explicit_destination = deployment.path_map.get(host.node_id)
             if _local_ssh_target(host.ssh):
-                destination_dir = str(model_path)
+                destination_dir = explicit_destination or str(model_path)
+                destination_path = Path(destination_dir)
                 present = (
-                    {
-                        path.name: path.stat().st_size
-                        for path in model_path.iterdir()
-                        if path.is_file()
-                    }
-                    if model_path.is_dir()
+                {
+                    path.name: path.stat().st_size
+                    for path in destination_path.iterdir()
+                    if path.is_file()
+                }
+                    if destination_path.is_dir()
                     else {}
                 )
             else:
-                destination_dir = remote_model_dir(host.ssh, portable_model_path)
+                destination_dir = explicit_destination or remote_model_dir(
+                    host.ssh, portable_model_path
+                )
                 present = remote_file_sizes(host.ssh, destination_dir)
             plan = plan_staging(
                 model_path,
@@ -1655,6 +1557,16 @@ def _run_staging_job(
                 name: (shard_sizes | sidecar_sizes)[name]
                 for name in needed
             }
+            # When this Mac is one end, the data takes the address the
+            # collectives verified (Thunderbolt first) if SSH answers there.
+            source_address = destination_address = None
+            if needed and _local_ssh_target(source_host) != _local_ssh_target(host.ssh):
+                if not _local_ssh_target(host.ssh):
+                    destination_address = fabric_transfer_address(host.ssh, host.ips)
+                elif source_entry is not None:
+                    source_address = fabric_transfer_address(
+                        source_host, source_entry.ips
+                    )
             result = stage_files_from_source(
                 plan,
                 model_path=model_path,
@@ -1664,7 +1576,18 @@ def _run_staging_job(
                 destination_dir=destination_dir,
                 parallel=parallel,
                 progress=progress,
+                source_address=source_address,
+                destination_address=destination_address,
             )
+            if result.bytes_copied:
+                logger.info(
+                    "Staged %.1f GB to %s over %s in %.0f s (%.2f GB/s)",
+                    result.bytes_copied / 1024**3,
+                    assignment.node_id,
+                    destination_address or source_address or "the paired address",
+                    result.seconds,
+                    result.gigabytes_per_second,
+                )
 
             def finish(
                 job: dict[str, Any],
@@ -1691,14 +1614,6 @@ def _run_staging_job(
                 job["error"] = "Model staging failed on " + ", ".join(failed_nodes)
 
         _update_staging_job(job_id, complete)
-        if failed_nodes:
-            _record_cluster_incident(
-                Severity.ERROR,
-                "staging_failed",
-                "Model staging failed on " + ", ".join(failed_nodes),
-                job_id=job_id,
-                deployment_id=deployment.deployment_id,
-            )
     except Exception as exc:  # noqa: BLE001 - background job reports the failure
         def fail(job: dict[str, Any], *, error=str(exc)) -> None:
             job["status"] = "failed"
@@ -1706,14 +1621,6 @@ def _run_staging_job(
             job["error"] = error
 
         _update_staging_job(job_id, fail)
-        # Already on the staging worker thread: a blocking record is fine.
-        _record_cluster_incident(
-            Severity.ERROR,
-            "staging_failed",
-            str(exc),
-            job_id=job_id,
-            deployment_id=deployment.deployment_id,
-        )
 
 
 @router.post("/stage")
@@ -1792,18 +1699,54 @@ async def cluster_stage_status(job_id: str):
     return snapshot
 
 
-@router.get("/status")
-async def cluster_status(route_to: str | None = None):
-    """Return this node's read-only distributed capability snapshot."""
-
+def _reconcile_runtime_ownership(payload: dict[str, Any], pool: Any) -> None:
+    """Retained marker files do not establish engine ownership."""
+    loaded: set[str] = set()
+    loading: set[str] = set()
+    launchers = []
+    for model_id in getattr(pool, "get_loaded_model_ids", lambda: [])():
+        entry = pool.get_entry(model_id)
+        status = getattr(getattr(entry, "engine", None), "cluster_status", None)
+        if not callable(status):
+            continue
+        try:
+            launcher = status() | {"model_id": model_id}
+        except Exception:
+            continue
+        loaded.add(launcher.get("deployment_id"))
+        launchers.append(launcher)
     try:
-        status = await asyncio.to_thread(
-            collect_cluster_status,
-            route_to=route_to,
+        registry = get_cluster_registry()
+        for model_id in pool.get_model_ids():
+            entry = pool.get_entry(model_id)
+            if entry is not None and getattr(entry, "is_loading", False):
+                deployment = registry.get_for_model(entry.model_path)
+                if deployment is not None:
+                    loading.add(deployment.deployment_id)
+                    if deployment.deployment_id not in loaded:
+                        launchers.append(
+                            {
+                                "deployment_id": deployment.deployment_id,
+                                "model_id": model_id,
+                                "phase": "loading",
+                            }
+                        )
+    except (AttributeError, OSError, RuntimeError, ValueError):
+        pass
+    for job in payload.get("jobs", []):
+        deployment_id = job.get("deployment_id")
+        job["ownership"] = (
+            "loaded"
+            if deployment_id in loaded
+            else "loading" if deployment_id in loading else "detached"
         )
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
-    return status.to_dict() | {"runtime_jobs": read_runtime_markers()}
+        if job["ownership"] == "detached":
+            job["live"] = False
+        for launcher in launchers:
+            if deployment_id == launcher.get("deployment_id"):
+                job["ranks"] = launcher.get("ranks", [])
+                job["endpoint"] = launcher.get("endpoint")
+    payload["launchers"] = launchers
 
 
 @router.get("/runtime")
@@ -1812,580 +1755,15 @@ async def cluster_runtime():
 
     payload = await asyncio.to_thread(read_runtime_markers)
     if _get_engine_pool is None:
+        _reconcile_runtime_ownership(payload, None)
         return payload
     try:
         pool = _engine_pool()
     except HTTPException:
+        _reconcile_runtime_ownership(payload, None)
         return payload
-    launchers: list[dict[str, Any]] = []
-    for model_id in pool.get_loaded_model_ids():
-        entry = pool.get_entry(model_id)
-        status = getattr(getattr(entry, "engine", None), "cluster_status", None)
-        if not callable(status):
-            continue
-        launcher = status() | {"model_id": model_id}
-        launchers.append(launcher)
-        for job in payload.get("jobs", []):
-            if job.get("deployment_id") == launcher.get("deployment_id"):
-                job["ranks"] = launcher.get("ranks", [])
-                job["endpoint"] = launcher.get("endpoint")
-    payload["launchers"] = launchers
+    _reconcile_runtime_ownership(payload, pool)
     return payload
-
-
-@router.get("/diagnostics")
-async def cluster_diagnostics():
-    """Downloadable, bounded evidence for one cluster support report.
-
-    The bundle is deliberately read-only. It captures the same local status,
-    runtime markers, launcher tails, approved plans, and staging progress that
-    are otherwise spread across several panels, while removing credentials and
-    shortening unbounded worker output before the browser downloads it.
-    """
-
-    errors: list[str] = []
-    try:
-        status = await asyncio.to_thread(collect_cluster_status)
-        status_payload: dict[str, Any] | None = status.to_dict()
-    except (OSError, RuntimeError, ValueError) as exc:
-        status_payload = None
-        errors.append(f"local status: {type(exc).__name__}: {exc}")
-
-    try:
-        runtime_payload = await cluster_runtime()
-    except (OSError, RuntimeError, ValueError) as exc:
-        runtime_payload = {"jobs": [], "launchers": []}
-        errors.append(f"runtime: {type(exc).__name__}: {exc}")
-
-    deployments: list[ClusterDeployment] = []
-    registry_payload: dict[str, Any]
-    try:
-        registry = get_cluster_registry()
-        deployments = list(registry.list())[:16]
-        registry_payload = registry.to_dict()
-    except RuntimeError as exc:
-        registry_payload = {"schema_version": 1, "deployments": []}
-        errors.append(f"registry: {type(exc).__name__}: {exc}")
-
-    peer_health: list[dict[str, Any]] = []
-    for deployment in deployments:
-        try:
-            health = await asyncio.to_thread(
-                check_peers,
-                {
-                    rank: (host.node_id, host.ssh)
-                    for rank, host in enumerate(deployment.hosts)
-                },
-                deployment_id=deployment.deployment_id,
-                require_heartbeat=True,
-            )
-            peer_health.append(
-                {
-                    "deployment_id": deployment.deployment_id,
-                    "healthy": all(item.healthy for item in health),
-                    "summary": describe_failure(health),
-                    "peers": [item.to_dict() for item in health],
-                }
-            )
-        except (OSError, RuntimeError, ValueError) as exc:
-            errors.append(
-                f"peer health for {deployment.deployment_id}: "
-                f"{type(exc).__name__}: {exc}"
-            )
-
-    with _STAGING_JOBS_LOCK:
-        staging_jobs = json.loads(
-            json.dumps(list(_STAGING_JOBS.values())[-_MAX_STAGING_JOBS:])
-        )
-    incidents: list[dict[str, Any]] = []
-    try:
-        incidents = [
-            incident.to_dict() for incident in get_cluster_incidents().list()
-        ]
-    except RuntimeError as exc:
-        errors.append(f"incidents: {type(exc).__name__}: {exc}")
-    payload = {
-        "schema_version": 1,
-        "generated_at": datetime.now(UTC).isoformat(),
-        "scope": "local-only cluster support bundle",
-        "status": status_payload,
-        "runtime": runtime_payload,
-        "registry": registry_payload,
-        "peer_health": peer_health,
-        "staging_jobs": staging_jobs,
-        "incidents": incidents,
-        "errors": errors,
-    }
-    return _redact_diagnostic(payload)
-
-
-@router.get("/incidents")
-async def cluster_incidents(since: int = Query(default=0, ge=0)):
-    """Return incidents after the caller's cursor, plus the new cursor.
-
-    The ``since`` cursor makes monotonic merge a server-enforced property: a
-    poll can only ever add records the browser has not seen, so no refresh can
-    wipe error state. Dismissal (below) is the only removal path.
-    """
-
-    try:
-        store = get_cluster_incidents()
-    except RuntimeError as exc:
-        raise HTTPException(status_code=503, detail=str(exc)) from exc
-    incidents = [incident.to_dict() for incident in store.list(since_seq=since)]
-    for item in incidents:
-        item["message"] = _redact_diagnostic(item["message"])
-    return {
-        "incidents": incidents,
-        "latest_seq": store.latest_seq(),
-        # Identity of the seq numbering. A corrupt-log reset restarts seq at
-        # 1 under a new epoch; a client holding an old cursor must detect the
-        # change and restart from 0 instead of going silent forever.
-        "epoch": store.epoch,
-    }
-
-
-@router.post("/incidents/{incident_id}/dismiss")
-async def dismiss_cluster_incident(incident_id: str):
-    """Mark one incident dismissed — server-owned, so it survives reloads."""
-
-    try:
-        store = get_cluster_incidents()
-    except RuntimeError as exc:
-        raise HTTPException(status_code=503, detail=str(exc)) from exc
-    if not store.dismiss(incident_id):
-        raise HTTPException(status_code=404, detail="Unknown incident.")
-    return {"ok": True}
-
-
-@router.get("/discover")
-async def cluster_discover():
-    """Return untrusted Bonjour peer suggestions without enrolling them."""
-
-    return await asyncio.to_thread(discover_all_peers)
-
-
-@router.post("/pairing-token")
-async def cluster_pairing_token(request: ClusterPairingTokenRequest):
-    """Generate a pairing token for QR code exchange."""
-
-    from .discovery import generate_pairing_token
-
-    try:
-        token = generate_pairing_token(shared_secret=request.shared_secret)
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
-    return {"pairing_token": token}
-
-
-@router.post("/verify-pairing-token")
-async def cluster_verify_pairing_token(
-    request: ClusterPairingTokenVerificationRequest,
-):
-    """Verify a pairing token received via QR code scan."""
-
-    return {
-        "valid": verify_pairing_token(
-            request.token,
-            shared_secret=request.shared_secret,
-        )
-    }
-
-
-@router.post("/join-keys")
-async def cluster_create_join_key(
-    request: ClusterJoinKeyRequest,
-    response: Response,
-):
-    """Create one expiring, single-use CUDA worker join command."""
-
-    from .ssh_keys import get_or_create_ssh_key
-
-    controller_url = _controller_url(request)
-    try:
-        source_digest = await asyncio.to_thread(worker_source_digest)
-        key_pair = await asyncio.to_thread(get_or_create_ssh_key)
-        join_key, record = get_cluster_enrollment().issue_join_key(
-            controller_url=controller_url,
-            source_digest=source_digest,
-            ttl=request.ttl_seconds,
-        )
-    except (EnrollmentError, OSError, RuntimeError) as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
-    command = build_cuda_join_command(
-        controller_url=controller_url,
-        join_key=join_key,
-        controller_key_fingerprint=key_pair.fingerprint,
-        source_digest=source_digest,
-    )
-    response.headers["Cache-Control"] = "no-store"
-    response.headers["Pragma"] = "no-cache"
-    return record | {
-        "command": command,
-        "controller_key_fingerprint": key_pair.fingerprint,
-        "single_use": True,
-    }
-
-
-@router.get("/join-status")
-async def cluster_join_status():
-    """List pending commands and credential-free enrolled CUDA nodes."""
-
-    try:
-        return get_cluster_enrollment().to_dict()
-    except RuntimeError as exc:
-        raise HTTPException(status_code=503, detail=str(exc)) from exc
-
-
-@router.delete("/join-keys/{join_id}")
-async def cluster_revoke_join_key(join_id: str):
-    if not re.fullmatch(r"[a-f0-9]{16}", join_id):
-        raise HTTPException(status_code=400, detail="invalid join-key ID")
-    if not get_cluster_enrollment().revoke_join_key(join_id):
-        raise HTTPException(status_code=404, detail="join key not found")
-    return {"ok": True, "join_id": join_id}
-
-
-@join_router.get("/bootstrap.py")
-async def cluster_cuda_bootstrap_program():
-    """Serve the bootstrap whose SHA-256 is pinned in the admin command."""
-
-    return PlainTextResponse(
-        cuda_bootstrap_program(),
-        media_type="text/x-python; charset=utf-8",
-        headers={
-            "Cache-Control": "no-store",
-            "X-Content-Type-Options": "nosniff",
-        },
-    )
-
-
-@join_router.post("/claim")
-async def cluster_claim_join_key(
-    request: ClusterWorkerClaimRequest,
-    response: Response,
-    authorization: str | None = Header(default=None),
-):
-    """Consume a join key and return a short-lived source-download session."""
-
-    from .ssh_keys import get_or_create_ssh_key
-
-    raw_key = _join_bearer(authorization)
-    addresses = _join_addresses(request.addresses)
-    try:
-        session_token, session = get_cluster_enrollment().claim(
-            raw_key,
-            node_id=request.node_id,
-            hostname=request.hostname,
-            ssh_user=request.ssh_user,
-            ssh_port=request.ssh_port,
-            addresses=addresses,
-        )
-        key_pair = await asyncio.to_thread(get_or_create_ssh_key)
-    except (EnrollmentError, RuntimeError):
-        # Bearer failures intentionally have one response so callers cannot
-        # distinguish expired, revoked, and already-used credentials.
-        raise HTTPException(
-            status_code=401, detail="invalid enrollment credential"
-        ) from None
-    response.headers["Cache-Control"] = "no-store"
-    return {
-        "session_token": session_token,
-        "session_expires_at": session.expires_at,
-        "source_digest": session.source_digest,
-        "controller_public_key": key_pair.public_key,
-        "controller_key_fingerprint": key_pair.fingerprint,
-    }
-
-
-@join_router.get("/source")
-async def cluster_cuda_worker_source(
-    authorization: str | None = Header(default=None),
-):
-    """Download the exact controller source snapshot under a join session."""
-
-    raw_session = _join_bearer(authorization)
-    try:
-        get_cluster_enrollment().authorize_session(raw_session)
-    except (EnrollmentError, RuntimeError):
-        raise HTTPException(
-            status_code=401, detail="invalid enrollment credential"
-        ) from None
-    bundle = await asyncio.to_thread(worker_source_bundle)
-    return Response(
-        content=bundle,
-        media_type="application/gzip",
-        headers={
-            "Cache-Control": "no-store",
-            "Content-Disposition": 'attachment; filename="omlx-cluster-worker.tar.gz"',
-            "X-Content-Type-Options": "nosniff",
-        },
-    )
-
-
-@join_router.post("/complete")
-async def cluster_complete_worker_join(
-    request: ClusterWorkerCompleteRequest,
-    authorization: str | None = Header(default=None),
-):
-    """Pin the worker's SSH identity and persist it without join secrets."""
-
-    from .ssh_keys import pin_enrolled_host_key, ssh_public_key_fingerprint
-
-    raw_session = _join_bearer(authorization)
-    addresses = _join_addresses(request.addresses)
-    try:
-        session = get_cluster_enrollment().authorize_session(raw_session)
-    except (EnrollmentError, RuntimeError):
-        raise HTTPException(
-            status_code=401, detail="invalid enrollment credential"
-        ) from None
-    try:
-        observed_fingerprint = ssh_public_key_fingerprint(
-            request.ssh_host_public_key
-        )
-    except (ValueError, TypeError) as exc:
-        raise HTTPException(status_code=400, detail="invalid worker SSH host key") from exc
-    if not hmac.compare_digest(observed_fingerprint, request.ssh_host_fingerprint):
-        raise HTTPException(status_code=400, detail="worker SSH fingerprint mismatch")
-    if request.source_digest != session.source_digest:
-        raise HTTPException(status_code=400, detail="worker source digest mismatch")
-    if (
-        request.node_id != session.node_id
-        or request.hostname != session.hostname
-        or request.ssh_user != session.ssh_user
-        or request.ssh_port != session.ssh_port
-        or addresses != session.addresses
-    ):
-        raise HTTPException(
-            status_code=400,
-            detail="worker identity changed after claiming the join key",
-        )
-
-    primary_address = addresses[0]
-    ssh_target = f"{request.ssh_user}@{primary_address}"
-    now = time.time()
-    node = EnrolledNode(
-        node_id=request.node_id,
-        hostname=request.hostname,
-        ssh=ssh_target,
-        ssh_user=request.ssh_user,
-        ssh_port=request.ssh_port,
-        addresses=addresses,
-        accelerator=request.accelerator,
-        platform=request.platform,
-        python_executable=request.python_executable,
-        source_digest=request.source_digest,
-        ssh_host_fingerprint=request.ssh_host_fingerprint,
-        joined_at=now,
-        last_seen_at=now,
-    )
-    try:
-        await asyncio.to_thread(
-            pin_enrolled_host_key,
-            hostname=primary_address,
-            public_key=request.ssh_host_public_key,
-        )
-        enrolled = get_cluster_enrollment().complete(raw_session, node)
-    except (EnrollmentError, OSError, RuntimeError, ValueError) as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
-    return enrolled.to_dict()
-
-
-@router.get("/ssh-key")
-async def cluster_ssh_key():
-    """Get the current SSH key pair information."""
-
-    from .ssh_keys import get_ssh_key_info
-
-    return await asyncio.to_thread(get_ssh_key_info)
-
-
-@router.post("/ssh-key/generate")
-async def cluster_generate_ssh_key(
-    overwrite: bool = Query(default=False),
-):
-    """Create the managed SSH key, rotating it only when explicitly requested."""
-
-    from .ssh_keys import generate_ssh_key_pair
-
-    try:
-        key_pair = await asyncio.to_thread(
-            generate_ssh_key_pair,
-            overwrite=overwrite,
-        )
-        return {
-            "success": True,
-            "available": True,
-            "key_type": key_pair.key_type,
-            "fingerprint": key_pair.fingerprint,
-            "public_key": key_pair.public_key,
-            "private_key_path": str(key_pair.private_key_path),
-            "public_key_path": str(key_pair.public_key_path),
-            "created_at": key_pair.created_at,
-        }
-    except Exception as exc:
-        raise HTTPException(status_code=500, detail=str(exc)) from exc
-
-
-@router.post("/ssh-key/exchange-token")
-async def cluster_generate_key_exchange_token(
-    request: ClusterKeyExchangeTokenRequest,
-):
-    """Generate a key exchange token for pairing with a peer."""
-
-    from .ssh_keys import generate_key_exchange_for_peer
-
-    try:
-        node_id = validate_ssh_target(request.node_id)
-        token = await asyncio.to_thread(
-            generate_key_exchange_for_peer,
-            node_id=node_id,
-            shared_secret=request.shared_secret,
-        )
-        return {"exchange_token": token}
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
-    except RuntimeError as exc:
-        raise HTTPException(status_code=500, detail=str(exc)) from exc
-
-
-@router.post("/ssh-key/exchange")
-async def cluster_exchange_keys(request: ClusterKeyExchangeRequest):
-    """Exchange SSH keys with a peer using their exchange token."""
-
-    from .ssh_keys import exchange_keys_with_peer
-
-    result = await asyncio.to_thread(
-        exchange_keys_with_peer,
-        peer_token=request.exchange_token,
-        shared_secret=request.shared_secret,
-    )
-    if not result["success"]:
-        raise HTTPException(status_code=400, detail=result["error"])
-    return result
-
-
-@router.post("/ssh-key/store-keychain")
-async def cluster_store_key_in_keychain():
-    """Store the SSH key fingerprint in macOS Keychain."""
-
-    from .ssh_keys import store_key_in_keychain
-
-    success = await asyncio.to_thread(store_key_in_keychain)
-    return {"stored": success}
-
-
-@router.get("/transports")
-async def cluster_transports(hosts: str = Query(...)):
-    """Detect available transports for the given cluster hosts.
-
-    Returns transport info (TB4, TB5, Ethernet, RDMA) and the recommended backend.
-    """
-
-    host_list = _validated_ssh_targets(hosts)
-    if not host_list:
-        raise HTTPException(status_code=400, detail="at least one host is required")
-    try:
-        matrix = await asyncio.to_thread(detect_cluster_transports, host_list)
-        # Cache the result so /discover can report transports without paying
-        # for an SSH round trip on its own request path.
-        record_peer_transports(matrix.transports)
-        return {
-            "transports": [t.__dict__ for t in matrix.transports],
-            "backend": matrix.backend,
-        }
-    except RuntimeError as exc:
-        raise HTTPException(status_code=500, detail=str(exc)) from exc
-
-
-@router.get("/peer-health")
-async def cluster_peer_health(hosts: str = Query(...), deployment_id: str = ""):
-    """Is every rank still answering?
-
-    A collective cannot proceed without all of them, so a peer that has gone
-    away should be visible as a stated failure rather than a hung request.
-    """
-
-    # Validate the complete optional ``user@host`` item before extracting the
-    # hostname used in the human-readable health result. Passing an unchecked
-    # leading-dash item to OpenSSH would let it be parsed as a client option.
-    entries = _validated_ssh_targets(hosts)
-    hosts_by_rank = {
-        index: (item.split("@")[-1], item) for index, item in enumerate(entries)
-    }
-    health = await asyncio.to_thread(
-        check_peers,
-        hosts_by_rank,
-        deployment_id=deployment_id,
-        require_heartbeat=bool(deployment_id),
-    )
-    healthy = all(item.healthy for item in health)
-    if deployment_id:
-        with _PEER_HEALTH_LOCK:
-            was_healthy = _PEER_HEALTH_LAST_HEALTHY.get(deployment_id)
-            _PEER_HEALTH_LAST_HEALTHY[deployment_id] = healthy
-        if was_healthy and not healthy:
-            lost = next((item for item in health if not item.healthy), None)
-            # to_thread: the store fsyncs while holding its lock, which must
-            # not stall the event loop mid-stream for every other request.
-            await asyncio.to_thread(
-                _record_cluster_incident,
-                Severity.ERROR,
-                "peer_unhealthy",
-                describe_failure(health),
-                source=(
-                    f"peer:{lost.node_id}"
-                    if lost is not None and lost.node_id
-                    else "coordinator"
-                ),
-                deployment_id=deployment_id,
-            )
-    return {
-        "peers": [item.to_dict() for item in health],
-        "healthy": healthy,
-        "summary": describe_failure(health),
-    }
-
-
-@router.get("/link-status")
-async def cluster_link_status(hosts: str = Query(...)):
-    """Report whether the fabric is actually usable, and how to fix it if not.
-
-    Device presence is not readiness: RDMA can be enabled but the port down, or
-    active but unroutable. Each state has a different remedy and one of them
-    needs administrator rights oMLX does not have, so the page has to say so
-    rather than silently falling back to TCP.
-    """
-
-    host_list = _validated_ssh_targets(hosts)
-    status = await asyncio.to_thread(assess_link, host_list)
-    payload = status.to_dict()
-    # The detail string embeds remote SSH stderr; the commands are pasteable
-    # fixes whose user@host must survive, so only detail is redacted.
-    payload["detail"] = _redact_diagnostic(payload["detail"])
-    return payload
-
-
-@router.post("/link-setup")
-async def cluster_link_setup(request: ClusterLinkSetupRequest):
-    """Authorize, configure, and verify the Thunderbolt fast path.
-
-    This is intentionally narrow: the browser cannot supply shell commands or
-    interface names. The server discovers the active RDMA ports and macOS owns
-    the administrator credential prompt.
-    """
-
-    try:
-        hosts = [validate_ssh_target(host) for host in request.hosts]
-        status = await asyncio.to_thread(configure_link, hosts)
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
-    except LinkAuthorizationCancelledError as exc:
-        raise HTTPException(status_code=409, detail=str(exc)) from exc
-    except LinkSetupError as exc:
-        raise HTTPException(status_code=503, detail=str(exc)) from exc
-    return status.to_dict()
 
 
 @router.post("/peer-probe")
@@ -2402,150 +1780,6 @@ async def cluster_peer_probe(request: ClusterPeerProbeRequest):
         raise HTTPException(status_code=503, detail=str(exc)) from exc
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
-
-
-@router.post("/cuda-fabric/verify")
-async def cluster_cuda_fabric_verify(request: ClusterCudaFabricVerifyRequest):
-    """Prove a selected CUDA pair with an isolated NCCL direct-link test."""
-
-    try:
-        members = [
-            host.model_copy(update={"ssh": validate_ssh_target(host.ssh.strip())})
-            for host in request.hosts
-        ]
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
-    if len({host.ssh for host in members}) != 2:
-        raise HTTPException(
-            status_code=400,
-            detail="CUDA fabric verification requires two distinct workers",
-        )
-
-    async def capability_for(host: ClusterCudaFabricMemberRequest) -> dict[str, Any]:
-        try:
-            return await asyncio.to_thread(probe_remote_host, host.ssh)
-        except (DistributedLaunchError, OSError, ValueError) as exc:
-            raise HTTPException(
-                status_code=409,
-                detail=f"Could not inspect {host.node_id}: {exc}",
-            ) from exc
-
-    capabilities = await asyncio.gather(
-        *(capability_for(host) for host in members)
-    )
-    probe_hosts: list[CudaFabricProbeHost] = []
-    for host, capability in zip(members, capabilities):
-        status = capability.get("status") or {}
-        node = status.get("node") or {}
-        runtime = status.get("runtime") or {}
-        transport = status.get("transport") or {}
-        rdma = transport.get("rdma") or {}
-        if node.get("accelerator") != "cuda":
-            raise HTTPException(
-                status_code=409,
-                detail=f"{host.node_id} did not report a CUDA accelerator",
-            )
-        if "nccl" not in set(node.get("distributed_backends") or []):
-            raise HTTPException(
-                status_code=409,
-                detail=f"{host.node_id} did not report MLX NCCL support",
-            )
-        if node.get("fabric_kind") != "connectx-7":
-            raise HTTPException(
-                status_code=409,
-                detail=f"{host.node_id} did not report a ConnectX interface",
-            )
-        addresses = rdma.get("addresses") or {}
-        interfaces = rdma.get("network_interfaces") or {}
-        endpoints = [
-            (
-                str(addresses[device]),
-                str(interfaces[device]),
-                str(device),
-            )
-            for device in rdma.get("devices") or []
-            if addresses.get(device) and interfaces.get(device)
-        ]
-        if not endpoints:
-            raise HTTPException(
-                status_code=409,
-                detail=(
-                    f"{host.node_id} has ConnectX hardware but no direct-link IP. "
-                    "Assign the ConnectX link in the device network settings, "
-                    "then press Verify again."
-                ),
-            )
-        try:
-            probe_hosts.append(
-                CudaFabricProbeHost(
-                    node_id=host.node_id,
-                    ssh=host.ssh,
-                    ips=tuple(endpoint[0] for endpoint in endpoints),
-                    interfaces=tuple(endpoint[1] for endpoint in endpoints),
-                    rdma_devices=tuple(endpoint[2] for endpoint in endpoints),
-                    python_executable=runtime.get("python_executable") or None,
-                )
-            )
-        except ValueError as exc:
-            raise HTTPException(status_code=409, detail=str(exc)) from exc
-
-    try:
-        return await asyncio.to_thread(
-            run_cuda_fabric_probe,
-            (probe_hosts[0], probe_hosts[1]),
-        )
-    except DistributedLaunchError as exc:
-        raise HTTPException(status_code=503, detail=str(exc)) from exc
-
-
-@router.post("/worker-smoke")
-async def cluster_worker_smoke(
-    timeout: float = Query(default=5.0, gt=0.0, le=30.0),
-):
-    """Exercise the isolated worker lifecycle without initializing MLX/JACCL."""
-
-    try:
-        return await asyncio.to_thread(run_worker_smoke, timeout=timeout)
-    except (OSError, RuntimeError, TimeoutError) as exc:
-        raise HTTPException(status_code=503, detail=str(exc)) from exc
-
-
-@router.post("/collective-smoke")
-async def cluster_collective_smoke(
-    timeout: float = Query(default=20.0, gt=0.0, le=60.0),
-):
-    """Run a two-rank loopback MLX collective without loading a model."""
-
-    try:
-        return await asyncio.to_thread(run_local_collective_smoke, timeout=timeout)
-    except (CollectiveSmokeError, OSError, RuntimeError, TimeoutError) as exc:
-        raise HTTPException(status_code=503, detail=str(exc)) from exc
-
-
-@router.post("/pipeline-smoke")
-async def cluster_pipeline_smoke(
-    timeout: float = Query(default=30.0, gt=0.0, le=90.0),
-):
-    """Run an unequal two-rank Nemotron-H graph without model weights."""
-
-    try:
-        return await asyncio.to_thread(run_local_pipeline_smoke, timeout=timeout)
-    except (CollectiveSmokeError, OSError, RuntimeError, TimeoutError) as exc:
-        raise HTTPException(status_code=503, detail=str(exc)) from exc
-
-
-@router.post("/plan")
-async def cluster_plan(request: ClusterPlanRequest):
-    """Plan explicit contiguous layers across rank-ordered node budgets."""
-
-    try:
-        plan = await asyncio.to_thread(_create_cluster_plan, request)
-    except (OSError, PlanningError, ValueError) as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
-    # The signature travels back with the plan so activation can prove it is
-    # launching the thing that was shown here, and not a re-plan built from a
-    # payload that quietly dropped the reserve, the cap or the role.
-    return _plan_with_signature(plan.to_dict())
 
 
 def _deployment_id(model_path: Path, plan_hash: str) -> str:
@@ -2570,17 +1804,19 @@ def _execution_for_request(
         requested,
         async_overlap=request.async_overlap,
         cache_affinity=request.cache_affinity,
+        prompt_cache_ssd=getattr(request, "prompt_cache_ssd", requested.prompt_cache_ssd),
+        prompt_cache_ssd_max_bytes=getattr(request, "prompt_cache_ssd_max_bytes", requested.prompt_cache_ssd_max_bytes),
         # The context chosen beside the model is both a reservation and a
         # runtime ceiling. Without this fallback the planner could reserve
         # 256k while the server used an unrelated advanced default (or no
         # bound at all), making the memory promise on screen untrue.
         max_kv_size=(
-            request.max_kv_size
-            or getattr(request, "target_context_tokens", None)
+            request.max_kv_size or getattr(request, "target_context_tokens", None)
         ),
         ring_connections_per_ip=(
             request.ring_connections_per_ip or requested.ring_connections_per_ip
         ),
+        mtp=bool(getattr(request, "mtp", False)),
     )
     return tune_execution_settings(
         requested,
@@ -2627,9 +1863,13 @@ def _create_deployment(
         model_source_python=request.model_source_python,
         nodes=request.nodes,
         execution_profile=request.execution_profile,
+        allocation=request.allocation,
         pipeline_microbatch_size=requested_microbatch,
         tensor_parallel_size=request.tensor_parallel_size,
         target_context_tokens=request.target_context_tokens,
+        path_map=request.path_map,
+        mtp=request.mtp,
+        tensor_split=request.tensor_split,
     )
     plan = _create_cluster_plan(plan_request)
     execution = _execution_for_request(
@@ -2673,6 +1913,7 @@ def _create_deployment(
         performance_profiles=_request_performance_profiles(request.nodes),
         tensor_parallel_size=request.tensor_parallel_size,
         target_context_tokens=request.target_context_tokens,
+        path_map=validate_model_path_map(request.path_map, tuple(host_ids)),
     )
     return deployment, plan.to_dict()
 
@@ -2685,6 +1926,9 @@ def _build_performance_plan(
     workload_profile: str,
     microbatch_size: int,
     context_tokens: int,
+    mtp: bool = False,
+    engram_ssd_offload: bool = False,
+    tensor_split: Any = "auto",
 ) -> ShardPlan:
     """Build a shard plan using the hybrid planner when tensor parallelism is active."""
 
@@ -2696,13 +1940,16 @@ def _build_performance_plan(
             workload_profile=workload_profile,
             microbatch_size=microbatch_size,
             context_tokens=context_tokens,
+            head_rank_extra_bytes=model.mtp_weight_bytes if mtp else 0,
+            tensor_split=tensor_split,
         )
     return plan_unequal_pipeline(
-        model,
+        with_mtp_head(model) if mtp else model,
         nodes,
         workload_profile=workload_profile,
         microbatch_size=microbatch_size,
         context_tokens=context_tokens,
+        engram_ssd_offload=engram_ssd_offload,
     )
 
 
@@ -2735,6 +1982,17 @@ def _performance_optimized_deployment(
     # a capped, Workstation-marked Mac came out of the probe holding almost its
     # whole ceiling.
     nodes = _node_budgets(request.nodes, profiles=profiles)
+    # Keep the approved plan's Engram decision instead of rereading settings.
+    engram_ssd_offload = any(item.ssd_weight_bytes for item in deployment.assignments)
+    # And its tensor split, so tuning re-measures the shares the user approved.
+    approved_split = next(
+        (
+            tensor_split_to_dict(item.tensor_parallel_split)
+            for item in deployment.assignments
+            if item.tensor_parallel_split
+        ),
+        "auto",
+    )
     plan = _build_performance_plan(
         model,
         nodes,
@@ -2742,6 +2000,9 @@ def _performance_optimized_deployment(
         workload_profile=deployment.execution.profile,
         microbatch_size=deployment.execution.pipeline_microbatch_size,
         context_tokens=request.target_context_tokens,
+        mtp=deployment.execution.mtp,
+        engram_ssd_offload=engram_ssd_offload,
+        tensor_split=approved_split,
     )
     execution = tune_execution_settings(
         deployment.execution,
@@ -2759,6 +2020,9 @@ def _performance_optimized_deployment(
             workload_profile=execution.profile,
             microbatch_size=execution.pipeline_microbatch_size,
             context_tokens=request.target_context_tokens,
+            mtp=deployment.execution.mtp,
+            engram_ssd_offload=engram_ssd_offload,
+            tensor_split=approved_split,
         )
     deployment_id = (
         request.deployment_id.strip()
@@ -2849,6 +2113,7 @@ async def cluster_node_roles() -> dict[str, Any]:
                 "summary": role.summary,
                 "detail": role.detail,
                 "reserve_bytes": role.reserve_bytes,
+                "reserve_fraction": role.reserve_fraction,
             }
             for role in ROLES.values()
         ],
@@ -2946,9 +2211,7 @@ async def cluster_models(request: ClusterModelInventoryRequest) -> dict[str, Any
             models = await asyncio.to_thread(
                 remote_model_inventory,
                 validated,
-                python_executable=(
-                    host.python_executable or "~/omlx-distributed/.venv/bin/python"
-                ),
+                python_executable=host.python_executable or DEFAULT_REMOTE_PYTHON,
             )
             source_python = host.python_executable or DEFAULT_REMOTE_PYTHON
             models = [
@@ -2990,11 +2253,45 @@ async def cluster_models(request: ClusterModelInventoryRequest) -> dict[str, Any
     }
 
 
+def _requested_links_fast(nodes: list[ClusterPlanNodeRequest]) -> bool:
+    """Whether every requested peer sits on a fast (JACCL/Thunderbolt) link.
+
+    The catalogue's default tie-break prefers pipeline at equal width because
+    it survives slow links; when the paired registry shows every requested
+    peer is reachable over JACCL/Thunderbolt RDMA, tensor parallelism is the
+    better recommendation — it splits per-token compute across the group.
+    The coordinator's own row is not in the paired registry, so only
+    non-self node_ids are consulted. Unknown or unpaired peers fail closed:
+    pipeline stays the recommendation where tensor would crawl.
+    """
+
+    if len(nodes) < 2:
+        return False
+    try:
+        identity = get_node_identity()
+        registry = get_device_registry()
+    except RuntimeError:
+        return False
+    for node in nodes:
+        if node.node_id == identity.node_id:
+            continue
+        if not registry.is_paired(node.node_id):
+            return False
+        record = registry.get(node.node_id) or {}
+        caps = record.get("caps")
+        if not isinstance(caps, dict):
+            return False
+        if not (caps.get("jaccl") or caps.get("thunderbolt")):
+            return False
+    return True
+
+
 def _catalogue_for_candidates(
     candidates: list[ClusterCatalogueModelRequest],
     nodes: list[NodeBudget],
     *,
     workload_profile: str,
+    prefer_tensor: bool = False,
 ) -> list[dict[str, Any]]:
     rows: list[dict[str, Any]] = []
     for candidate in candidates:
@@ -3017,6 +2314,7 @@ def _catalogue_for_candidates(
                 model_id=candidate.id,
                 declared_context_tokens=candidate.model_context_length,
                 workload_profile=workload_profile,
+                prefer_tensor=prefer_tensor,
             )
         except (OSError, PlanningError, RuntimeError, ValueError) as exc:
             fit = ModelFit(
@@ -3057,6 +2355,7 @@ async def cluster_catalogue(request: ClusterCatalogueRequest) -> dict[str, Any]:
     """
 
     nodes = _node_budgets(request.nodes)
+    prefer_tensor = _requested_links_fast(request.nodes)
 
     paths = [Path(item) for item in request.model_paths]
     if request.model_dir:
@@ -3078,6 +2377,7 @@ async def cluster_catalogue(request: ClusterCatalogueRequest) -> dict[str, Any]:
             request.models,
             nodes,
             workload_profile=request.execution_profile,
+            prefer_tensor=prefer_tensor,
         )
     else:
         catalogue = await asyncio.to_thread(
@@ -3085,6 +2385,7 @@ async def cluster_catalogue(request: ClusterCatalogueRequest) -> dict[str, Any]:
             paths,
             nodes,
             workload_profile=request.execution_profile,
+            prefer_tensor=prefer_tensor,
         )
         model_rows = [fit.to_dict() for fit in catalogue]
     runnable = [row for row in model_rows if row["fits"]]
@@ -3107,9 +2408,20 @@ async def cluster_deployments():
         raise HTTPException(status_code=503, detail=str(exc)) from exc
 
 
-@router.post("/deployments")
-async def activate_cluster_deployment(request: ClusterDeploymentRequest):
-    """Recompute, preflight, eagerly load, and prove one distributed model."""
+async def _activate_and_report(
+    request: ClusterDeploymentRequest,
+) -> dict[str, Any]:
+    """Recompute, preflight, eagerly load, and prove one distributed model.
+
+    This is the single activation pipeline behind both ``POST /deployments``
+    (explicit approval of a previewed plan) and the approve phase of
+    ``POST /replan`` (one-action deactivate → re-plan → reload). The
+    deactivate half of a replan is exactly what this pipeline already does:
+    ``pool.prepare_cluster_reload`` unloads the resident engine under the
+    pool lock — quiescence-gated, and for distributed engines the supervisor's
+    *verified* teardown is the memory barrier — before the registry swap and
+    the eager reload below.
+    """
 
     plan_changes: dict[str, Any] = {
         "changed": False,
@@ -3257,6 +2569,7 @@ async def activate_cluster_deployment(request: ClusterDeploymentRequest):
             loaded_deployment is not None
             and loaded_deployment.deployment_id == deployment.deployment_id
             and loaded_deployment.plan_hash == deployment.plan_hash
+            and loaded_deployment.path_map == deployment.path_map
         )
         if not already_loaded:
             await pool.prepare_cluster_reload(model_id)
@@ -3274,7 +2587,13 @@ async def activate_cluster_deployment(request: ClusterDeploymentRequest):
                 )
             canary = await engine.generate(
                 "__omlx_cluster_readiness__",
-                max_tokens=1,
+                # A one-token GenerationBatch still pipelines and then
+                # discards a successor graph. That terminal-only boundary can
+                # leave a peer inside its final JACCL all-reduce even though
+                # rank zero already produced a valid response. Four tokens
+                # exercise sustained synchronized decode and make readiness a
+                # stronger, representative proof.
+                max_tokens=4,
                 temperature=0.0,
                 top_p=1.0,
                 top_k=0,
@@ -3283,10 +2602,13 @@ async def activate_cluster_deployment(request: ClusterDeploymentRequest):
         except BaseException as exc:
             # A deployment is not active merely because it passed planning.
             # Remove the failed engine first, then restore the exact registry
-            # record clients saw before this request.
+            # record clients saw before this request. Rollback errors are only
+            # logged, so the caller still gets the readiness failure.
             try:
                 await pool.prepare_cluster_reload(model_id)
-            finally:
+            except Exception:
+                logger.exception("Could not unload failed cluster model %s", model_id)
+            try:
                 if previous is None:
                     await asyncio.to_thread(
                         registry.remove,
@@ -3301,6 +2623,10 @@ async def activate_cluster_deployment(request: ClusterDeploymentRequest):
                         unregister(model_id)
                 else:
                     await asyncio.to_thread(registry.upsert, previous)
+            except Exception:
+                logger.exception(
+                    "Could not restore the cluster registry for %s", model_id
+                )
             if isinstance(exc, Exception):
                 raise DistributedLaunchError(
                     f"Cluster readiness check failed: {exc}"
@@ -3309,23 +2635,8 @@ async def activate_cluster_deployment(request: ClusterDeploymentRequest):
     except PeerLostError as exc:
         # 409: the cluster is not in a state to start. Launching into a peer
         # that is not answering yields a collective that blocks forever.
-        await asyncio.to_thread(
-            _record_cluster_incident,
-            Severity.ERROR,
-            "activation_peer_lost",
-            str(exc),
-            deployment_id=deployment.deployment_id if deployment else None,
-        )
         raise HTTPException(status_code=409, detail=str(exc)) from exc
     except ModelBusyError as exc:
-        await asyncio.to_thread(
-            _record_cluster_incident,
-            Severity.ERROR,
-            "activation_model_busy",
-            "This model is serving a request and cannot change cluster "
-            "topology until that request finishes.",
-            deployment_id=deployment.deployment_id if deployment else None,
-        )
         raise HTTPException(
             status_code=409,
             detail=(
@@ -3334,31 +2645,10 @@ async def activate_cluster_deployment(request: ClusterDeploymentRequest):
             ),
         ) from exc
     except DistributedLaunchError as exc:
-        await asyncio.to_thread(
-            _record_cluster_incident,
-            Severity.ERROR,
-            "activation_launch_failed",
-            str(exc),
-            deployment_id=deployment.deployment_id if deployment else None,
-        )
         raise HTTPException(status_code=503, detail=str(exc)) from exc
     except ModelNotFoundError as exc:
-        await asyncio.to_thread(
-            _record_cluster_incident,
-            Severity.ERROR,
-            "activation_model_not_found",
-            str(exc),
-            deployment_id=deployment.deployment_id if deployment else None,
-        )
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     except (OSError, PlanningError, ValueError) as exc:
-        await asyncio.to_thread(
-            _record_cluster_incident,
-            Severity.ERROR,
-            "activation_rejected",
-            str(exc),
-            deployment_id=deployment.deployment_id if deployment else None,
-        )
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     return {
         "ok": True,
@@ -3385,8 +2675,292 @@ async def activate_cluster_deployment(request: ClusterDeploymentRequest):
     }
 
 
+@router.post("/deployments")
+async def activate_cluster_deployment(request: ClusterDeploymentRequest):
+    """Recompute, preflight, eagerly load, and prove one distributed model."""
+
+    return await _activate_and_report(request)
+
+
+class ClusterReplanRequest(BaseModel):
+    """One-action deactivate → re-plan → reload for a clustered model.
+
+    With no ``approved_placement`` this is a dry run: it renders the plan the
+    one-action call would launch, signed, with a diff against the running
+    placement. Posting that signature back performs the whole dance at once.
+
+    ``nodes``/``hosts``/``backend`` default to the current deployment's, so a
+    budget-only or context-only change needs no host details; a membership
+    change (a node joining or leaving the model) is expressed by posting the
+    new explicit ``nodes`` + ``hosts`` lists. ``path_map`` likewise defaults
+    to the current deployment's per-node paths so a replan does not silently
+    revert a heterogeneous-path cluster to same-path resolution.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    deployment_id: str | None = Field(default=None, max_length=128)
+    model_path: str | None = Field(default=None, max_length=4096)
+    model_source: str | None = Field(default=None, max_length=255)
+    model_source_python: str | None = Field(default=None, max_length=4096)
+    backend: Literal["auto", "ring", "jaccl", "jaccl-ring"] | None = None
+    nodes: list[ClusterPlanNodeRequest] | None = Field(
+        default=None, min_length=2, max_length=64
+    )
+    hosts: list[ClusterHostRequest] | None = Field(
+        default=None, min_length=2, max_length=64
+    )
+    execution_profile: Literal["interactive", "balanced", "throughput"] = "balanced"
+    auto_tune: bool = False
+    sampling_rank_only: bool = True
+    async_overlap: bool = True
+    cache_affinity: bool = True
+    prompt_cache_ssd: bool = True
+    prompt_cache_ssd_max_bytes: int = Field(default=20 * 1024**3, gt=0)
+    max_kv_size: int | None = Field(default=None, gt=0)
+    ring_connections_per_ip: int | None = Field(default=None, ge=1, le=32)
+    tensor_parallel_size: int | None = Field(default=None, ge=1, le=64)
+    target_context_tokens: int | None = Field(default=None, ge=1, le=1_048_576)
+    path_map: dict[str, str] | None = Field(default=None, max_length=64)
+    # None keeps the current deployment's Lightning MTP choice.
+    mtp: bool | None = None
+    approved_placement: str | None = Field(default=None, min_length=16, max_length=64)
+
+
+_REPLAN_STEPS = (
+    "deactivate (quiescence-gated unload with verified teardown)",
+    "re-plan (recomputed server-side and pinned by signature)",
+    "reload (eager distributed load with readiness canary)",
+)
+
+
+@router.post("/replan")
+async def replan_cluster_deployment(request: ClusterReplanRequest):
+    """Collapse deactivate → re-plan → reload into one action.
+
+    The engine-pool quiescence gate (``prepare_cluster_reload``) refuses to
+    interrupt in-flight requests, and the distributed supervisor's verified
+    teardown is the memory barrier between the old world and the new one: if
+    teardown cannot be proven, the old registry record stays and the error
+    says what survived.
+    """
+
+    try:
+        registry = get_cluster_registry()
+    except RuntimeError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+
+    current: ClusterDeployment | None = None
+    if request.deployment_id:
+        current = await asyncio.to_thread(registry.get, request.deployment_id)
+        if current is None:
+            raise HTTPException(status_code=404, detail="cluster deployment not found")
+    elif request.model_path:
+        current = await asyncio.to_thread(registry.get_for_model, request.model_path)
+
+    if current is None and not (request.model_path and request.nodes and request.hosts):
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                "replan needs an existing deployment (deployment_id or a "
+                "model_path with a registered deployment) or an explicit "
+                "model_path together with nodes and hosts"
+            ),
+        )
+
+    derived: dict[str, bool] = {
+        "nodes": False,
+        "hosts": False,
+        "backend": False,
+        "path_map": False,
+    }
+    nodes = request.nodes
+    if nodes is None:
+        if current is None:
+            raise HTTPException(status_code=400, detail="nodes are required")
+        nodes = [
+            ClusterPlanNodeRequest(**payload)
+            for payload in nodes_from_deployment(current)
+        ]
+        derived["nodes"] = True
+    hosts = request.hosts
+    if hosts is None:
+        if current is None:
+            raise HTTPException(status_code=400, detail="hosts are required")
+        hosts = [
+            ClusterHostRequest(**payload) for payload in hosts_from_deployment(current)
+        ]
+        derived["hosts"] = True
+    backend = request.backend
+    if backend is None:
+        if current is None:
+            raise HTTPException(status_code=400, detail="backend is required")
+        backend = current.backend
+        derived["backend"] = True
+    path_map = request.path_map
+    if path_map is None and current is not None and current.path_map:
+        # Per-node paths are part of the deployment contract: a replan that
+        # dropped them would silently revert workers to the coordinator's
+        # shared path. Carry them forward unless the caller overrides.
+        path_map = dict(current.path_map)
+        derived["path_map"] = True
+    if backend == "auto":
+        # rdma_ctl on every member → jaccl; any member without it pulls the
+        # whole cluster onto the TCP ring. Derived from the posted host
+        # records; launch preflight re-verifies the live state.
+        try:
+            selection = select_cluster_backend(members_from_host_records(hosts))
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        backend_decision: dict[str, Any] = selection.to_dict()
+        backend = selection.backend
+    else:
+        backend_decision = {
+            "backend": backend,
+            "reason": "operator-selected backend",
+            "blockers": [],
+            "members": [
+                member.to_dict() for member in members_from_host_records(hosts)
+            ],
+        }
+    try:
+        _validate_cluster_hosts(hosts)
+        effective = ClusterDeploymentRequest(
+            deployment_id=request.deployment_id
+            or (current.deployment_id if current else None),
+            model_path=(request.model_path or (current.model if current else "")),
+            model_source=request.model_source,
+            model_source_python=request.model_source_python,
+            backend=backend,
+            nodes=nodes,
+            hosts=hosts,
+            execution_profile=request.execution_profile,
+            auto_tune=request.auto_tune,
+            sampling_rank_only=request.sampling_rank_only,
+            async_overlap=request.async_overlap,
+            cache_affinity=request.cache_affinity,
+            prompt_cache_ssd=request.prompt_cache_ssd,
+            prompt_cache_ssd_max_bytes=request.prompt_cache_ssd_max_bytes,
+            max_kv_size=request.max_kv_size,
+            ring_connections_per_ip=request.ring_connections_per_ip,
+            tensor_parallel_size=(
+                request.tensor_parallel_size
+                if request.tensor_parallel_size is not None
+                else current.tensor_parallel_size if current is not None else 1
+            ),
+            target_context_tokens=(
+                request.target_context_tokens
+                if request.target_context_tokens is not None
+                else current.target_context_tokens if current is not None else 8192
+            ),
+            path_map=path_map,
+            mtp=(
+                request.mtp
+                if request.mtp is not None
+                else current is not None and current.execution.mtp
+            ),
+            # Not consulted by planning; activation re-checks the real one
+            # below. Preview callers do not have a signature yet.
+            approved_placement=request.approved_placement or ("0" * 16),
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    try:
+        deployment, plan = await asyncio.to_thread(_create_deployment, effective)
+    except (OSError, PlanningError, ValueError) as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    signed_plan = _plan_with_signature(plan)
+    changes = (
+        _plan_changes(placement_view(current), plan) if current is not None else None
+    )
+
+    if request.approved_placement is None:
+        return {
+            "ok": True,
+            "mode": "preview",
+            "steps": list(_REPLAN_STEPS),
+            "derived": derived,
+            "current": (summarize_deployment(current) if current is not None else None),
+            "changes": changes,
+            "deployment_id": deployment.deployment_id,
+            "backend": deployment.backend,
+            "backend_decision": backend_decision,
+            "plan": signed_plan,
+        }
+
+    if request.approved_placement.strip() != signed_plan["placement_signature"]:
+        raise HTTPException(
+            status_code=409,
+            detail=(
+                "This is not the plan the replan preview showed — the budgets, "
+                "roles or layer split changed in between. Preview again and "
+                f"approve what it shows. As posted, this request would place: "
+                f"{_describe_placement(plan)}."
+            ),
+        )
+
+    result = await _activate_and_report(effective)
+    return result | {
+        "mode": "applied",
+        "replan": {
+            "steps": list(_REPLAN_STEPS),
+            "derived": derived,
+            "backend_decision": backend_decision,
+            "previous": (
+                summarize_deployment(current) if current is not None else None
+            ),
+            "changes": changes,
+        },
+    }
+
+
+@router.delete("/forget")
+async def forget_cluster(node_id: str | None = None):
+    """Forget one peer, or leave the entire cluster, without remote contact.
+
+    A signed model placement cannot survive losing a rank. Remove affected
+    deployments after verified local teardown; retain all other peer trust.
+    Omitting node_id, or selecting this Mac, leaves the whole local cluster.
+    """
+    from .pairing_routes import PairingError, _manager, _pairing_http_error
+
+    manager = _manager()
+    peers = await asyncio.to_thread(manager.paired_devices)
+    deployments = await asyncio.to_thread(get_cluster_registry().list)
+    forget_all = node_id is None or node_id == manager.node_id
+    affected = [
+        deployment
+        for deployment in deployments
+        if forget_all or any(host.node_id == node_id for host in deployment.hosts)
+    ]
+    targets = [
+        peer["node_id"] for peer in peers if forget_all or peer["node_id"] == node_id
+    ]
+    if not forget_all and not targets and not affected:
+        raise HTTPException(status_code=404, detail="cluster member not found")
+    # Do not revoke peer trust if local teardown fails or a request is active.
+    for deployment in affected:
+        await deactivate_cluster_deployment(deployment.deployment_id, local_only=True)
+    results = []
+    try:
+        for target in targets:
+            results.append(await asyncio.to_thread(manager.unpair, target))
+    except PairingError as exc:
+        raise _pairing_http_error(exc) from exc
+    return {
+        "ok": True,
+        "local_only": True,
+        "stopped": False,
+        "forgotten_node_ids": targets,
+        "removed_deployment_ids": [item.deployment_id for item in affected],
+        "revocations": results,
+    }
+
+
 @router.delete("/deployments/{deployment_id}")
-async def deactivate_cluster_deployment(deployment_id: str):
+async def deactivate_cluster_deployment(deployment_id: str, local_only: bool = False):
     """Stop the resident cluster, then disable future distributed loads."""
 
     registry = get_cluster_registry()
@@ -3400,7 +2974,14 @@ async def deactivate_cluster_deployment(deployment_id: str):
         except ModelNotFoundError:
             model_id = None
         if model_id is not None:
-            await pool.prepare_cluster_reload(model_id)
+            await pool.prepare_cluster_reload(
+                model_id, **({"local_only": True} if local_only else {})
+            )
+        await asyncio.to_thread(
+            stop_deployment_processes,
+            deployment,
+            **({"local_only": True} if local_only else {}),
+        )
         removed = await asyncio.to_thread(registry.remove, deployment_id)
         unregister = getattr(pool, "unregister_cluster_model", None)
         if model_id is not None and callable(unregister):
@@ -3420,5 +3001,114 @@ async def deactivate_cluster_deployment(deployment_id: str):
     return {
         "ok": True,
         "deployment_id": deployment_id,
+        "stopped": not local_only,
+        "local_only": local_only,
+    }
+
+
+@router.post("/deployments/{deployment_id}/unload")
+async def unload_cluster_deployment(deployment_id: str):
+    """Release resident ranks while keeping the signed deployment configured."""
+
+    registry = get_cluster_registry()
+    deployment = await asyncio.to_thread(registry.get, deployment_id)
+    if deployment is None:
+        raise HTTPException(status_code=404, detail="cluster deployment not found")
+    model_id = None
+    try:
+        pool = _engine_pool()
+        model_id = pool.resolve_cluster_model_id(deployment.model)
+        entry = pool.get_entry(model_id)
+        if entry is not None and entry.engine is not None:
+            await pool.prepare_cluster_reload(model_id)
+    except ModelNotFoundError:
+        # A configured deployment may legitimately be cold after restart.
+        # Keeping unload idempotent lets the dashboard recover without
+        # reconstructing EnginePool's private registration state.
+        model_id = None
+    except ModelBusyError as exc:
+        raise HTTPException(
+            status_code=409,
+            detail=(
+                "The cluster is serving a request. It will not be interrupted; "
+                "unload it after the request finishes."
+            ),
+        ) from exc
+    except RuntimeError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+    try:
+        teardown = await asyncio.to_thread(stop_deployment_processes, deployment)
+    except (DistributedTeardownError, DistributedLaunchError, RuntimeError) as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+    return {
+        "ok": True,
+        "deployment_id": deployment_id,
+        "model_id": model_id,
         "stopped": True,
+        "configured": True,
+        "teardown": teardown,
+    }
+
+
+@router.post("/deployments/{deployment_id}/load")
+async def load_cluster_deployment(deployment_id: str):
+    """Load a configured deployment and prove all ranks with a short canary."""
+
+    registry = get_cluster_registry()
+    deployment = await asyncio.to_thread(registry.get, deployment_id)
+    if deployment is None:
+        raise HTTPException(status_code=404, detail="cluster deployment not found")
+    try:
+        pool = _engine_pool()
+        try:
+            model_id = pool.resolve_cluster_model_id(deployment.model)
+        except ModelNotFoundError:
+            register = getattr(pool, "register_cluster_model", None)
+            if not callable(register):
+                raise
+            estimated_size = sum(
+                assignment.planned_weight_bytes
+                for assignment in deployment.assignments
+            )
+            model_id, _ = register(
+                deployment.model,
+                estimated_size=estimated_size,
+            )
+        entry = pool.get_entry(model_id)
+        resident = getattr(entry, "engine", None) if entry is not None else None
+        if resident is not None and (
+            getattr(resident, "runtime_failed_reason", None)
+            or getattr(entry, "pending_unload_reason", None)
+        ):
+            await pool.prepare_cluster_reload(model_id)
+        engine = await pool.get_engine(model_id)
+        if getattr(engine, "deployment", None) != deployment:
+            raise DistributedLaunchError(
+                "engine pool did not load the configured distributed plan"
+            )
+        canary = await engine.generate(
+            "__omlx_cluster_readiness__",
+            max_tokens=4,
+            temperature=0.0,
+            top_p=1.0,
+            top_k=0,
+            _request_id="omlx-internal-readiness",
+        )
+        status = engine.cluster_status()
+    except ModelBusyError as exc:
+        raise HTTPException(
+            status_code=409,
+            detail="The model is already changing state; wait and try again.",
+        ) from exc
+    except (DistributedLaunchError, RuntimeError) as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+    except ModelNotFoundError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return {
+        "ok": True,
+        "deployment_id": deployment_id,
+        "model_id": model_id,
+        "loaded": True,
+        "canary_completion_tokens": canary.completion_tokens,
+        "ranks": status.get("ranks", []),
     }
