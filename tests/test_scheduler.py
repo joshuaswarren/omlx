@@ -537,6 +537,24 @@ class TestSchedulerAddRequest:
         assert "empty" not in scheduler.requests
         assert not scheduler.waiting
 
+    def test_rejected_request_frees_its_admission_slot(self, mock_model, mock_tokenizer):
+        """A request refused after admission claims its slot gives the slot back,
+        both when add_request reserves and when it takes a preflight reservation."""
+        scheduler = Scheduler(model=mock_model, tokenizer=mock_tokenizer)
+
+        with pytest.raises(InvalidRequestError):
+            scheduler.add_request(
+                Request(request_id="bare", prompt=[], sampling_params=SamplingParams())
+            )
+        reservation = scheduler.reserve_request_admission()
+        with pytest.raises(InvalidRequestError):
+            scheduler.add_request(
+                Request(request_id="held", prompt=[], sampling_params=SamplingParams()),
+                admission_reservation_id=reservation,
+            )
+
+        assert scheduler._admission_request_ids == set()
+
     def test_add_multiple_requests(self, mock_model, mock_tokenizer):
         """Test adding multiple requests."""
         scheduler = Scheduler(model=mock_model, tokenizer=mock_tokenizer)

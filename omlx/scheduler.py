@@ -11929,47 +11929,52 @@ class Scheduler:
                 self._admission_request_ids.remove(admission_reservation_id)
                 self._admission_request_ids.add(request.request_id)
 
-        # Tokenize if needed
-        if request.prompt_token_ids is None:
-            if isinstance(request.prompt, str):
-                request.prompt_token_ids = self.tokenizer.encode(request.prompt)
-            else:
-                request.prompt_token_ids = list(request.prompt)
-            request.num_prompt_tokens = len(request.prompt_token_ids)
-        # BatchGenerator.insert refuses an empty prompt inside step(), which
-        # fails every request on the engine.
-        if not request.prompt_token_ids:
-            raise InvalidRequestError(
-                "prompt must contain at least one token", field="prompt"
-            )
-        self._resolve_generation_prompt_start(request)
-        self._resolve_system_prefix_end(request)
-        if self.moe_offload_stats is not None:
-            request.moe_offload_start = self.moe_offload_stats()
-
-        if self.block_aware_cache is not None:
-            # Arm MTP boundary alignment now: a prompt shorter than a block meets
-            # its first boundary mid-decode, before any capture would arm it.
-            self._detect_boundary_snapshot_need()
-        # Prefix-cache lookup is intentionally delayed until admission. That
-        # lets a same-prefix request wait for a relevant in-flight store_cache
-        # without blocking the scheduler lane that continues decode/prefill.
-        #
-        # Keep the immediate preflight only when no prefix cache lookup can
-        # change cached_tokens. With a block-aware cache, the in-stream
-        # _preflight_memory_check runs after lookup with the final cache state.
-        if self.block_aware_cache is None:
-            request.remaining_tokens = request.prompt_token_ids
-            try:
-                self.preflight_or_raise(
-                    num_prompt_tokens=request.num_prompt_tokens,
-                    cached_tokens=request.cached_tokens or 0,
-                    request_id=request.request_id,
+        # Everything between claiming the slot and the insert below gives the
+        # slot back if it raises; otherwise a refused request holds it forever.
+        try:
+            # Tokenize if needed
+            if request.prompt_token_ids is None:
+                if isinstance(request.prompt, str):
+                    request.prompt_token_ids = self.tokenizer.encode(request.prompt)
+                else:
+                    request.prompt_token_ids = list(request.prompt)
+                request.num_prompt_tokens = len(request.prompt_token_ids)
+            # BatchGenerator.insert refuses an empty prompt inside step(), which
+            # fails every request on the engine.
+            if not request.prompt_token_ids:
+                raise InvalidRequestError(
+                    "prompt must contain at least one token", field="prompt"
                 )
-            except BaseException:
-                self._release_paged_cache_for_request(request.request_id)
-                self.release_request_admission(request.request_id)
-                raise
+            self._resolve_generation_prompt_start(request)
+            self._resolve_system_prefix_end(request)
+            if self.moe_offload_stats is not None:
+                request.moe_offload_start = self.moe_offload_stats()
+
+            if self.block_aware_cache is not None:
+                # Arm MTP boundary alignment now: a prompt shorter than a block meets
+                # its first boundary mid-decode, before any capture would arm it.
+                self._detect_boundary_snapshot_need()
+            # Prefix-cache lookup is intentionally delayed until admission. That
+            # lets a same-prefix request wait for a relevant in-flight store_cache
+            # without blocking the scheduler lane that continues decode/prefill.
+            #
+            # Keep the immediate preflight only when no prefix cache lookup can
+            # change cached_tokens. With a block-aware cache, the in-stream
+            # _preflight_memory_check runs after lookup with the final cache state.
+            if self.block_aware_cache is None:
+                request.remaining_tokens = request.prompt_token_ids
+                try:
+                    self.preflight_or_raise(
+                        num_prompt_tokens=request.num_prompt_tokens,
+                        cached_tokens=request.cached_tokens or 0,
+                        request_id=request.request_id,
+                    )
+                except BaseException:
+                    self._release_paged_cache_for_request(request.request_id)
+                    raise
+        except BaseException:
+            self.release_request_admission(request.request_id)
+            raise
 
         with self._admission_lock:
             self.requests[request.request_id] = request
