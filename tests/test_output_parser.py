@@ -963,6 +963,47 @@ class TestOutputParserFactory:
         assert final.finish_reason == "tool_calls"
         assert json.loads(final.tool_calls[0]["arguments"]) == {"files": {key: "x"}}
 
+    def test_minimax_m3_parser_reports_unparsable_tool_call(self, monkeypatch):
+        module = types.ModuleType("mlx_vlm.tools.parsers.minimax_m3")
+
+        def parse_tool_call(text):
+            raise ValueError("MiniMax M3 tool invocation has invalid tag")
+
+        module.parse_tool_call = parse_tool_call
+        monkeypatch.setitem(sys.modules, "mlx_vlm.tools.parsers.minimax_m3", module)
+        ns = "]<]minimax[>["
+        tokenizer = CohereTokenizer(
+            {
+                1: "Let me validate the policy.",
+                2: f'{ns}<tool_call>{ns}<invoke name="validate">{ns}</invoke>{ns}</tool_call>',
+            }
+        )
+        factory = detect_output_parser(
+            "MiniMax-M3-4bit",
+            tokenizer,
+            {"model_type": "minimax_m3_vl"},
+        )
+        session = factory.create_session(tokenizer)
+        session.process_token(1)
+        session.process_token(2)
+
+        final = session.finalize()
+
+        assert final.tool_calls == []
+        assert final.tool_call_failed is True
+
+    def test_minimax_m3_parser_plain_answer_is_not_a_failed_call(self):
+        tokenizer = CohereTokenizer({1: "Just an answer."})
+        factory = detect_output_parser(
+            "MiniMax-M3-4bit",
+            tokenizer,
+            {"model_type": "minimax_m3_vl"},
+        )
+        session = factory.create_session(tokenizer)
+        session.process_token(1)
+
+        assert session.finalize().tool_call_failed is False
+
     def test_minimax_m3_parser_normalizes_thinking_and_strips_eos(self):
         tokenizer = CohereTokenizer(
             {

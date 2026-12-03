@@ -4136,11 +4136,12 @@ async def list_models_status(_: bool = Depends(verify_api_key)):
             m["is_hidden"] = base_ms is not None and base_ms.is_hidden
             if ms and ms.max_tokens is not None:
                 max_tokens = ms.max_tokens
-            model_has_settings = (
-                sm.has_settings(model_id)
-                or sm.has_settings(source_model_id)
-                or sm.get_exposed_profile_source_model_id(model_id) is not None
-            )
+            has_settings = getattr(sm, "has_settings", None)
+            profile_source = getattr(sm, "get_exposed_profile_source_model_id", None)
+            model_has_settings = bool(
+                has_settings is not None
+                and (has_settings(model_id) or has_settings(source_model_id))
+            ) or (profile_source is not None and profile_source(model_id) is not None)
         else:
             m["is_favorite"] = False
             m["is_hidden"] = False
