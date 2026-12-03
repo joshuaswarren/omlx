@@ -114,6 +114,9 @@ def _make_loaded_engine(model_type=None, tokenizer=None, **overrides):
 
     mock_vlm_model = MagicMock()
     mock_vlm_model.config = mock_config
+    # Real model classes only expose predict_fine_route when they ship a
+    # density router; MagicMock fabricates it, so delete the attribute.
+    del mock_vlm_model.predict_fine_route
 
     engine._vlm_model = mock_vlm_model
     engine._tokenizer = tokenizer or MockVLMTokenizer()
@@ -1677,6 +1680,37 @@ class TestPrepareVisionInputs:
         call_kwargs = mock_prepare.call_args[1]
         assert isinstance(call_kwargs["prompts"], prompt_type)
         assert call_kwargs["images"] == pages
+
+    @pytest.mark.skipif(not HAS_MLX, reason="MLX not available")
+    @patch("mlx_vlm.utils.prepare_inputs")
+    @patch("mlx_vlm.prompt_utils.apply_chat_template")
+    def test_density_router_reprepares_with_fine_route(
+        self, mock_vlm_act, mock_prepare
+    ):
+        """Granite Docling's router voting fine re-runs prepare_inputs with
+        fine_route=True so the processor emits fine image tokens."""
+        engine = self._setup_engine_for_vision(model_type="granite_docling")
+        engine._vlm_model.predict_fine_route = MagicMock(
+            return_value=mx.array([True])
+        )
+        mock_vlm_act.return_value = [{"role": "user", "content": "formatted"}]
+        pixels = mx.zeros((1, 3, 8, 8))
+        mock_prepare.return_value = {
+            "input_ids": mx.array([[1, 2, 3]]),
+            "pixel_values": pixels,
+            "pixel_attention_mask": mx.ones((1, 8)),
+        }
+
+        from PIL import Image
+
+        engine._prepare_vision_inputs(
+            [{"role": "user", "content": "Read this page"}],
+            [Image.new("RGB", (4, 4), "red")],
+        )
+
+        engine._vlm_model.predict_fine_route.assert_called_once()
+        assert mock_prepare.call_count == 2
+        assert mock_prepare.call_args[1]["fine_route"] is True
 
     def test_single_image_model_rejects_multi(self):
         """SINGLE_IMAGE_ONLY_MODELS raise ValueError for multiple images."""

@@ -4103,6 +4103,20 @@ class VLMBatchedEngine(BaseEngine):
             if extra_model_inputs.get(key) is not None
         }
 
+    def _route_density_images(self, inputs: Dict[str, Any]) -> bool:
+        # Granite Docling's checkpoint router picks the fine path per page; the
+        # pinned mlx-vlm exposes it but wires no auto route (mlx-vlm#2846).
+        predict = getattr(self._vlm_model, "predict_fine_route", None)
+        if predict is None or inputs.get("pixel_values") is None:
+            return False
+        try:
+            routed = predict(
+                inputs["pixel_values"], inputs.get("pixel_attention_mask")
+            )
+        except ValueError:
+            return False  # the checkpoint ships the API but no router weights
+        return bool(mx.any(routed))
+
     def _prepare_vision_inputs(
         self,
         messages: list[dict[str, Any]],
@@ -4341,6 +4355,7 @@ class VLMBatchedEngine(BaseEngine):
 
         # Images with cached features and grids skip the image processor.
         fast_cached_features = None
+        fine_route = False
         inputs = None
         if num_audios == 0 and num_videos == 0:
             fast = self._try_build_cached_vision_inputs(prompt, images)
@@ -4401,6 +4416,16 @@ class VLMBatchedEngine(BaseEngine):
                     videos=videos if videos else None,
                     prompts=prompts,
                 )
+                if self._route_density_images(inputs):
+                    fine_route = True
+                    inputs = prepare_inputs(
+                        self._processor,
+                        images=images if images else None,
+                        audio=audio if audio else None,
+                        videos=videos if videos else None,
+                        prompts=prompts,
+                        fine_route=True,
+                    )
 
         input_ids = inputs["input_ids"]
         pixel_values = inputs.get("pixel_values")
@@ -4476,6 +4501,7 @@ class VLMBatchedEngine(BaseEngine):
                                 if isinstance(prefix_prompt, str)
                                 else prefix_prompt
                             ),
+                            **({"fine_route": True} if fine_route else {}),
                         )
                         prefix_ids = prefix_inputs["input_ids"]
                         prefix_tokens = (
