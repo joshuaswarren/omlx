@@ -16,7 +16,9 @@ import base64
 import ctypes
 import mmap
 import os
+import threading
 import time
+import weakref
 import zlib
 from fcntl import ioctl
 
@@ -36,7 +38,11 @@ _WEIGHT_OFFSET = 0x274
 _WEIGHT_BYTES = 0x80000
 _SRC_BYTES = 0x4000
 _OUT_BYTES = 0x8000
+_OUT_ALLOC = 0x10000
 _WAIT_S = 1.0
+_SPIN_ITERS = 256
+# Marker written past the tile's output region: the HW only fills _OUT_BYTES,
+# so the flag can never collide with a real fp16 result (e.g. +inf 0x7c00).
 _SENTINEL = b"\x00\x7c"
 
 # BTSP task descriptor for the canonical 512x256 fp16 tile GEMV, frozen from
@@ -85,20 +91,22 @@ _IOCTL_SUBMIT = _iowr(_DRM_ANE_SUBMIT, ctypes.sizeof(_Submit))
 
 
 class _Buffer:
-    """One mmap-backed ANE BO."""
-
     def __init__(self, fd: int, size: int):
         self.fd = fd
         self.size = size
         self.bo = _BoInit(size=size)
         ioctl(fd, _IOCTL_BO_INIT, self.bo)
-        self.map = mmap.mmap(
-            fd,
-            size,
-            mmap.MAP_SHARED,
-            mmap.PROT_READ | mmap.PROT_WRITE,
-            offset=self.bo.offset,
-        )
+        try:
+            self.map = mmap.mmap(
+                fd,
+                size,
+                mmap.MAP_SHARED,
+                mmap.PROT_READ | mmap.PROT_WRITE,
+                offset=self.bo.offset,
+            )
+        except BaseException:
+            ioctl(fd, _IOCTL_BO_FREE, _BoFree(handle=self.bo.handle))
+            raise
         self.closed = False
 
     def write(self, data: bytes) -> None:
@@ -116,14 +124,11 @@ class _Buffer:
 
 
 def _pack_weights(matrix: np.ndarray, out: np.ndarray) -> None:
-    """Pack a canonical (512, 256) fp16 tile into the ANE DMA blob."""
     packed = matrix.reshape(16, 32, 256).transpose(0, 2, 1).reshape(16, -1)
     out.reshape(-1, 16384)[:16, 6 : 6 + 256 * 32] = packed
 
 
 class _Device:
-    """Owns the accel fd and one persistent tile program per weight tile."""
-
     def __init__(self, path: str = _ACCEL_PATH):
         self.fd = os.open(path, os.O_RDWR)
 
@@ -131,21 +136,27 @@ class _Device:
         return _Buffer(self.fd, size)
 
     def open_tile(self, weights: np.ndarray):
-        """Build the persistent program for one (512, 256) weight tile.
-
-        The blob is programmed once; eval only rewrites the source vector.
-        """
         packed = np.zeros(_WEIGHT_BYTES // 2, dtype=np.float16)
         _pack_weights(weights, packed)
         command = bytearray(_WEIGHT_OFFSET + packed.nbytes)
         command[: len(_DESCRIPTOR)] = _DESCRIPTOR
         command[_WEIGHT_OFFSET:] = packed.tobytes()
-        cmd = self.buffer(len(command))
-        out = self.buffer(_OUT_BYTES)
-        src = self.buffer(_SRC_BYTES)
-        btsp = self.buffer(len(_DESCRIPTOR))
-        cmd.write(bytes(command))
-        btsp.write(bytes(_DESCRIPTOR))
+        bufs = []
+        try:
+            cmd = self.buffer(len(command))
+            bufs.append(cmd)
+            out = self.buffer(_OUT_ALLOC)
+            bufs.append(out)
+            src = self.buffer(_SRC_BYTES)
+            bufs.append(src)
+            btsp = self.buffer(len(_DESCRIPTOR))
+            bufs.append(btsp)
+            cmd.write(bytes(command))
+            btsp.write(bytes(_DESCRIPTOR))
+        except BaseException:
+            for buf in bufs:
+                buf.close()
+            raise
         request = _Submit(
             tsk_size=_TD_SIZE,
             td_count=1,
@@ -156,65 +167,68 @@ class _Device:
         request.handles[0] = cmd.bo.handle
         request.handles[4] = out.bo.handle
         request.handles[5] = src.bo.handle
-        return _TileProgram(self.fd, cmd, out, src, request)
+        return _TileProgram(self.fd, cmd, out, src, btsp, request)
 
     def close(self) -> None:
         os.close(self.fd)
 
 
 class _TileProgram:
-    __slots__ = ("fd", "cmd", "out", "src", "request")
+    __slots__ = ("fd", "cmd", "out", "src", "btsp", "request")
 
-    def __init__(self, fd, cmd, out, src, request):
+    def __init__(self, fd, cmd, out, src, btsp, request):
         self.fd = fd
         self.cmd = cmd
         self.out = out
         self.src = src
+        self.btsp = btsp
         self.request = request
 
     def eval(self, activation: np.ndarray) -> np.ndarray:
-        """Run the tile GEMV for one (256,) fp16 activation slice."""
         source = np.zeros(_SRC_BYTES // 2, dtype=np.float16)
         source[: _TILE_COLS * 32 : 32] = activation
         self.src.write(source.tobytes())
-        self.out.map.seek(0)
-        self.out.map.write(_SENTINEL)
+        self.out.map[_OUT_BYTES : _OUT_BYTES + 2] = _SENTINEL
         ioctl(self.fd, _IOCTL_SUBMIT, self.request)
         deadline = time.monotonic() + _WAIT_S
-        while self.out.map[:2] == _SENTINEL and time.monotonic() < deadline:
-            pass
+        spins = 0
+        while self.out.map[_OUT_BYTES : _OUT_BYTES + 2] == _SENTINEL:
+            if time.monotonic() >= deadline:
+                raise TimeoutError("ANE output was not written before timeout")
+            spins += 1
+            if spins > _SPIN_ITERS:
+                time.sleep(1e-4)
         self.out.map.seek(0)
         raw = self.out.map.read(_OUT_BYTES)
-        if raw[:2] == _SENTINEL:
-            raise TimeoutError("ANE output was not written before timeout")
         return np.frombuffer(raw, dtype=np.float16)[: _TILE_ROWS * 32 : 32].copy()
 
     def close(self) -> None:
-        for buf in (self.cmd, self.out, self.src):
+        for buf in (self.cmd, self.out, self.src, self.btsp):
             buf.close()
 
 
 class _WeightProgram:
-    """Packed ANE programs covering one fp16 weight matrix."""
-
     def __init__(self, device: _Device, weights: np.ndarray):
         rows, cols = weights.shape
         self.rows = rows
         self.col_tiles = (cols + _TILE_COLS - 1) // _TILE_COLS
         self.tiles: list[list[_TileProgram]] = []
         padded = np.zeros((_TILE_ROWS, _TILE_COLS), dtype=np.float16)
-        for r0 in range(0, rows, _TILE_ROWS):
-            row_tiles = []
-            for c0 in range(0, cols, _TILE_COLS):
-                padded.fill(0)
-                r = min(_TILE_ROWS, rows - r0)
-                c = min(_TILE_COLS, cols - c0)
-                padded[:r, :c] = weights[r0 : r0 + r, c0 : c0 + c]
-                row_tiles.append(device.open_tile(padded.copy()))
-            self.tiles.append(row_tiles)
+        try:
+            for r0 in range(0, rows, _TILE_ROWS):
+                row_tiles = []
+                for c0 in range(0, cols, _TILE_COLS):
+                    padded.fill(0)
+                    r = min(_TILE_ROWS, rows - r0)
+                    c = min(_TILE_COLS, cols - c0)
+                    padded[:r, :c] = weights[r0 : r0 + r, c0 : c0 + c]
+                    row_tiles.append(device.open_tile(padded.copy()))
+                self.tiles.append(row_tiles)
+        except BaseException:
+            self.close()
+            raise
 
     def gemv(self, activation: np.ndarray) -> np.ndarray:
-        """y = W @ x for one fp16 activation, fp32-accumulated across K."""
         out = np.zeros(self.rows, dtype=np.float32)
         act = np.zeros(_TILE_COLS, dtype=np.float16)
         for ri, row_tiles in enumerate(self.tiles):
@@ -230,40 +244,68 @@ class _WeightProgram:
             out[r0 : r0 + r] = acc[:r]
         return out
 
+    def close(self) -> None:
+        for row_tiles in self.tiles:
+            for tile in row_tiles:
+                tile.close()
+        self.tiles.clear()
+
 
 _device: _Device | None = None
-_weight_programs: dict[int, tuple[mx.array, _WeightProgram]] = {}
+_device_lock = threading.Lock()
+_weight_programs: dict[int, _WeightProgram] = {}
+_programs_lock = threading.Lock()
 
 
 def _get_device() -> _Device:
     global _device
-    if _device is None:
-        _device = _Device()
-    return _device
+    with _device_lock:
+        if _device is None:
+            _device = _Device()
+        return _device
+
+
+def _drop_program(key: int, program: _WeightProgram) -> None:
+    with _programs_lock:
+        if _weight_programs.get(key) is program:
+            del _weight_programs[key]
+    program.close()
 
 
 def available() -> bool:
     """Whether the omarchy-ane device node can be opened on this host."""
-    if _device is not None:
-        return True
-    if not os.path.exists(_ACCEL_PATH):
-        return False
     try:
-        _get_device()
+        fd = os.open(_ACCEL_PATH, os.O_RDWR)
     except OSError:
         return False
+    os.close(fd)
     return True
 
 
+def shutdown() -> None:
+    """Close every cached weight program and the device fd."""
+    global _device
+    with _programs_lock:
+        programs = list(_weight_programs.values())
+        _weight_programs.clear()
+    for program in programs:
+        program.close()
+    with _device_lock:
+        device, _device = _device, None
+    if device is not None:
+        device.close()
+
+
 def _program_for(cpu_weight: mx.array) -> _WeightProgram:
-    """Programs are keyed on the caller's persistent weight array."""
     key = id(cpu_weight)
-    entry = _weight_programs.get(key)
-    if entry is None:
-        weights = np.asarray(cpu_weight, dtype=np.float16)
-        entry = (cpu_weight, _WeightProgram(_get_device(), weights))
-        _weight_programs[key] = entry
-    return entry[1]
+    with _programs_lock:
+        program = _weight_programs.get(key)
+        if program is None:
+            weights = np.asarray(cpu_weight, dtype=np.float16)
+            program = _WeightProgram(_get_device(), weights)
+            _weight_programs[key] = program
+            weakref.finalize(cpu_weight, _drop_program, key, program)
+    return program
 
 
 def cpu_fp16_affine_qmm_t(

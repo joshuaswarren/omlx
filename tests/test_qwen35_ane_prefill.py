@@ -6,10 +6,12 @@ from types import SimpleNamespace
 
 import mlx.core as mx
 import mlx.nn as nn
+import numpy as np
 import pytest
 
 import omlx.patches.qwen35_ane_prefill as ane_patch
 from omlx.custom_kernels.quant_matmul import ane as fast
+from omlx.custom_kernels.quant_matmul import ane_accel
 from omlx.patches import qwen35_packed_linear
 
 
@@ -3519,10 +3521,6 @@ def test_tuner_floor_delegates_to_the_patch_rule():
 
 
 def test_accel_pack_weights_layout():
-    import numpy as np
-
-    from omlx.custom_kernels.quant_matmul import ane_accel
-
     matrix = np.zeros((512, 256), dtype=np.float16)
     matrix[0, 0] = 1.0
     matrix[511, 255] = 2.0
@@ -3535,8 +3533,6 @@ def test_accel_pack_weights_layout():
 
 
 def test_accel_hybrid_qmm_cpu_leg_matches_reference():
-    from omlx.custom_kernels.quant_matmul import ane_accel
-
     bits, group_size = 4, 64
     K, cpu_n, gpu_n, M = 128, 64, 64, 3
     mx.random.seed(0)
@@ -3568,8 +3564,6 @@ def test_accel_hybrid_qmm_cpu_leg_matches_reference():
 
 
 def test_accel_hybrid_qmm_rejects_bad_shapes():
-    from omlx.custom_kernels.quant_matmul import ane_accel
-
     x = mx.zeros((1, 128), dtype=mx.float16)
     cpu_w = mx.zeros((64, 128), dtype=mx.float16)
     gpu_w, scales, biases = mx.quantize(
