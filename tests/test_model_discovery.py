@@ -7,6 +7,7 @@ import struct
 from pathlib import Path
 
 import pytest
+from transformers import AutoConfig
 
 from omlx import gguf
 from omlx.model_discovery import (
@@ -2647,8 +2648,6 @@ class TestGgufDiscovery:
 
     def test_inkling_projector_derives_the_inkling2_vision_type(self):
         """A clip projector beside inkling2_loop yields a loadable HF config."""
-        from transformers import AutoConfig
-
         config = gguf.derive_config(
             {
                 "general.architecture": "inkling2_loop",
