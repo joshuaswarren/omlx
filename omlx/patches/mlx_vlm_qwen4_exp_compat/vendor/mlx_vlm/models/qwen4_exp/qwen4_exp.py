@@ -188,6 +188,25 @@ def _from_mlx_lm_layout(model, weights):
 
 
 class Model(Qwen3_5Model):
+    @staticmethod
+    def quantization_path_aliases(path: str) -> tuple[str, ...]:
+        # _from_mlx_lm_layout renames the loaded weights, but the
+        # checkpoint's quantization entries keep the mlx-lm paths.
+        stripped = path.removeprefix("language_model.")
+        aliases = []
+        if "_hyper_connection.block_inject_weight" in stripped:
+            aliases.append(
+                stripped.replace(
+                    "_hyper_connection.block_inject_weight",
+                    "_hyper_connection.input_mix_weight_down",
+                )
+            )
+        if "ngram_embedding.shards." in stripped:
+            aliases.append(
+                stripped.replace("ngram_embedding.shards.", "ngram_embedding.")
+            )
+        return tuple(aliases)
+
     def __init__(self, config: ModelConfig):
         nn.Module.__init__(self)
         self.config = config

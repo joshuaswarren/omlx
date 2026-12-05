@@ -851,6 +851,35 @@ def _mlx_lm_layout(model, params):
     return saved
 
 
+def test_mlx_lm_renamed_modules_resolve_their_quantization_entries():
+    """Modules _from_mlx_lm_layout renames still find the checkpoint's
+    per-module quantization entry at the mlx-lm path (jundot/omlx#5955)."""
+    qwen4 = importlib.import_module("mlx_vlm.models.qwen4_exp")
+    model = qwen4.Model(_tiny_config())
+    quantization = {
+        "model.layers.0.attn_hyper_connection.input_mix_weight_down": {
+            "bits": 8,
+            "group_size": 64,
+        },
+        "model.layers.1.ple.ple_embedding.ngram_embedding.0": {
+            "bits": 5,
+            "group_size": 64,
+        },
+    }
+    inject = vlm_utils._quantization_for_module_path(
+        quantization,
+        "language_model.model.layers.0.attn_hyper_connection.block_inject_weight",
+        model,
+    )
+    assert inject == {"bits": 8, "group_size": 64}
+    shard = vlm_utils._quantization_for_module_path(
+        quantization,
+        "language_model.model.layers.1.ple.ple_embedding.ngram_embedding.shards.0",
+        model,
+    )
+    assert shard == {"bits": 5, "group_size": 64}
+
+
 @pytest.mark.parametrize("vision", [False, True])
 @pytest.mark.parametrize("mode", ["resident", "mmap"])
 def test_qwen4_mlx_lm_conversion_loads_like_the_runtime_layout(
