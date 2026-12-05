@@ -261,12 +261,19 @@ def _variant_ggufs(folder: Path) -> list[Path]:
         variants = sorted(path for path in folder.iterdir() if path.is_dir())
     except OSError:
         return []
-    return [
-        path
-        for variant in variants
-        for path in _root_ggufs(variant)
-        if is_split_variant(f"{variant.name}/{path.name}")
-    ]
+    files = []
+    for variant in variants:
+        roots = _root_ggufs(variant)
+        parts = [
+            path
+            for path in roots
+            if is_split_variant(f"{variant.name}/{path.name}")
+        ]
+        if not parts:
+            continue
+        files.extend(parts)
+        files.extend(path for path in roots if file_kind(path.name) == "mmproj")
+    return files
 
 
 def _model_ggufs(folder: Path) -> list[Path]:

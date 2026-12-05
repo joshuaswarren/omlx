@@ -2698,6 +2698,26 @@ class TestGgufDiscovery:
         assert info["directory"] == str(repo)
         assert info["projectors"] == ["mmproj-BF16.gguf"]
 
+    def test_projector_beside_split_variant_parts_is_paired(
+        self, tmp_path, write_gguf
+    ):
+        repo = tmp_path / "models" / "unsloth"
+        variant = repo / "UD-Q4_K_XL"
+        prefix = "unsloth-UD-Q4_K_XL"
+        for index in (1, 2):
+            write_gguf(
+                variant / f"{prefix}-{index:05d}-of-00002.gguf", QWEN_GGUF
+            )
+        write_gguf(variant / "mmproj-BF16.gguf", PROJECTOR_GGUF)
+
+        models = gguf.find_models(repo)
+
+        assert [model.model_id for model in models] == [prefix]
+        assert [path.name for path in models[0].projectors] == ["mmproj-BF16.gguf"]
+        discovered = discover_models(tmp_path / "models", tmp_path / "gguf")
+        info = gguf.source_info(discovered[prefix].model_path)
+        assert info["projectors"] == ["mmproj-BF16.gguf"]
+
     @pytest.mark.parametrize(
         "parts, complete",
         [
