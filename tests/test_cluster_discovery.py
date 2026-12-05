@@ -1254,6 +1254,29 @@ def test_multicast_loop_rebuilds_wedged_socket():
         service.stop()
 
 
+def test_multicast_loop_rebuild_backoff_survives_deep_reset_count():
+    socks = [FakeSocket(), FakeSocket(), FakeSocket()]
+    service, _ = _service(socket_factory=lambda: socks.pop(0))
+    service._consecutive_socket_resets = 1024
+    service._needs_socket_reset = True
+    service._last_socket_reset_at = 0.0
+    service.config.iface_poll_interval = 0.0
+    service.config.hello_interval = 0.0
+
+    service.start()
+    try:
+        deadline = time.time() + 5
+        while time.time() < deadline:
+            if service._consecutive_socket_resets > 1024:
+                break
+            time.sleep(0.02)
+        assert service._consecutive_socket_resets == 1025
+        assert service._socket is not None
+        assert service.health()["multicast_loop_alive"] is True
+    finally:
+        service.stop()
+
+
 def test_spawned_thread_restarts_after_crash(monkeypatch):
     service, _ = _service()
     monkeypatch.setattr(service._stop, "wait", lambda _timeout: None)
