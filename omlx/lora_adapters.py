@@ -259,8 +259,18 @@ def _pairs(spec: _Spec, shapes: dict[str, Any]) -> dict[str, dict[str, Any]]:
             raise AdapterError(f"{module_path} is missing its LoRA A or B tensor")
         if _a_in_rank(spec, pair["a"][1])[1] != _b_out_rank(spec, pair["b"][1])[1]:
             raise AdapterError(f"{module_path} has LoRA A and B of different ranks")
-        if _decoder_location(module_path) is None:
+        location = _decoder_location(module_path)
+        if location is None:
             outside.append(module_path)
+            continue
+        name = location[1]
+        if (
+            "experts" in name.split(".")
+            or name.rsplit(".", 1)[-1] in _MOE_PROJECTIONS
+        ):
+            raise AdapterError(
+                f"{module_path} is a MoE router or expert, which is not supported"
+            )
     if outside:
         raise AdapterError(
             "only projections inside the decoder layers can be adapted; "

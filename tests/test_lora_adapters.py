@@ -181,6 +181,8 @@ def test_adapter_info_and_compatibility(tmp_path):
         ({"loftq_config": {"loftq_bits": 4}}, None, "LoftQ"),
         ({}, "lm_head", "decoder layers"),
         ({}, "visual.layers.0.qkv", "decoder layers"),
+        ({}, "layers.0.mlp.experts", "expert"),
+        ({}, "layers.0.mlp.gate", "router"),
     ],
 )
 def test_unsupported_adapters_report_why(tmp_path, config, extra, problem):
