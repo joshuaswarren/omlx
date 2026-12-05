@@ -599,6 +599,41 @@ class TestPagedCacheManager:
         assert manager.free_block_queue.num_free_blocks == queue_before + 1
         assert block.next_free_block is not None
 
+    def test_allocate_block_reclaims_released_blocks_at_max(self):
+        """Released zero-ref blocks are reclaimed once the pool hits max_blocks.
+
+        release_for_eviction() keeps blocks in allocated_blocks so cache
+        lookups still hit them; without a reclaim step the pool wedges at
+        max_blocks even though every non-null block is evictable.
+        """
+        manager = PagedCacheManager(block_size=64, max_blocks=4, initial_blocks=4)
+
+        blocks = manager.get_new_blocks(3)  # 3 + null block = max_blocks
+        for index, block in enumerate(blocks):
+            manager.register_block_hash(block, [index])
+
+        manager.release_for_eviction([block.block_id for block in blocks])
+        assert manager.free_blocks == 0
+
+        reclaimed = manager.allocate_block()
+        assert reclaimed is not None
+        assert reclaimed.ref_count == 1
+        assert reclaimed.block_id == blocks[0].block_id  # LRU victim
+        assert blocks[0].block_hash is None
+
+        more = manager.get_new_blocks(2)
+        assert [b.block_id for b in more] == [blocks[1].block_id, blocks[2].block_id]
+
+    def test_allocate_block_never_reclaims_referenced_blocks(self):
+        """Referenced blocks are not reclaimed when the pool hits max_blocks."""
+        manager = PagedCacheManager(block_size=64, max_blocks=4, initial_blocks=4)
+
+        blocks = manager.get_new_blocks(3)
+        assert manager.allocate_block() is None
+        with pytest.raises(ValueError):
+            manager.get_new_blocks(1)
+        assert all(block.ref_count == 1 for block in blocks)
+
     def test_increment_ref(self):
         """Test incrementing reference count."""
         manager = PagedCacheManager(block_size=64, max_blocks=100, initial_blocks=100)
