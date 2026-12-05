@@ -421,6 +421,13 @@ class BatchedEngine(BaseEngine):
                     mtp_resident=bool(
                         getattr(self._model_settings, "mtp_enabled", False)
                     ),
+                    cpu_cold=bool(
+                        getattr(
+                            self._model_settings,
+                            "moe_expert_offload_cpu_cold",
+                            False,
+                        )
+                    ),
                 ),
                 self._model,
                 self._model_name,

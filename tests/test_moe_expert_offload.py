@@ -218,6 +218,33 @@ class TestApplyAndForward:
         stats = moe_offload_stats(model)
         assert stats["layers"] == 2 and stats["misses"] > 0
 
+    def test_decode_cpu_cold(self, tmp_path):
+        # Cold routes compute on the CPU stream: output tracks the resident
+        # model within the kernels' rounding scale, and a saturated cache
+        # leaves the cold expert's slots untouched.
+        model, _ = self._wrapped_model(tmp_path)
+        cases = [
+            (mx.random.normal((1, 1, D)), _ri(1, 1, K)),
+            (mx.random.normal((4, 1, D)), _ri(4, 1, K)),
+        ]
+        refs = [model(x, i) for x, i in cases]
+        mx.eval(*refs)
+        assert (
+            apply_moe_expert_offload(model, tmp_path, 0.25, cpu_cold=True) == 2
+        )
+        for (x, i), ref in zip(cases, refs):
+            got = model(x, i)
+            mx.eval(got)
+            assert bool(mx.allclose(ref, got, atol=4e-3))
+        # Routing the same indices again: the resident slots keep their
+        # experts while the cold tail stays on the CPU.
+        cache = model.layers[0].experts.switch_glu.cache
+        resident = set(cache.slot_of)
+        for x, i in cases:
+            got = model(x, i)
+            mx.eval(got)
+        assert set(cache.slot_of).issuperset(resident)
+
     def test_chunked_prefill_bit_exact_below_sort_threshold(self, tmp_path):
         # 27 tokens x k=2 = 54 indices: below the sort threshold, above the
         # 8-slot working set -> the chunking path runs and stays bit-exact.

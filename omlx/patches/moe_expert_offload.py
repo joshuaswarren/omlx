@@ -364,8 +364,14 @@ class ExpertCache:
     moe_offload_cache = True  # walked by materialize_offload_state / stats
 
     def __init__(
-        self, glu: SwitchGLU, capacity: int, disk: _GLUStoreView, floor: int = 1
+        self,
+        glu: SwitchGLU,
+        capacity: int,
+        disk: _GLUStoreView,
+        floor: int = 1,
+        cpu_cold: bool = False,
     ):
+        self.cpu_cold = cpu_cold
         self.n_experts = glu.gate_proj["weight"].shape[0]
         self.full_capacity = min(capacity, self.n_experts)
         # The capacity release_slots() shrinks to: the routing top-k floor.
@@ -540,14 +546,14 @@ class ExpertCache:
         self.warm = len(self.slot_of) == self.n_experts
         return slot
 
-    def ensure(self, idx: mx.array) -> None:
+    def ensure(self, idx: mx.array, always_install: bool = False) -> None:
         """Make every expert in ``idx`` resident; misses never evict the call's experts.
 
         Reads run on the IO pool; slot writes and eviction stay on this thread.
         """
         if self.warm:  # nothing can miss; skip it
             return
-        self._ensure_ids(idx.reshape(-1).tolist())
+        self._ensure_ids(idx.reshape(-1).tolist(), always_install=always_install)
 
     def _bind_staging(self) -> None:
         staging = self.disk._store._staging
@@ -569,7 +575,13 @@ class ExpertCache:
                 out[e] = self._submit(pool, e)
         return out
 
-    def _ensure_ids(self, ids, on_slow_read=None, pending=None) -> bool:
+    def _count_calls(self, ids) -> None:
+        np.add.at(self.score, np.asarray(ids, dtype=np.int64), 1.0)
+        self._calls += 1
+        if self._calls % _SCORE_DECAY_EVERY == 0:
+            self.score *= _SCORE_DECAY
+
+    def _ensure_ids(self, ids, on_slow_read=None, pending=None, always_install=False) -> bool:
         """:meth:`ensure` for routes already read back from the device.
 
         With ``on_slow_read`` (the decode overlap path), the call checks once,
@@ -587,12 +599,23 @@ class ExpertCache:
         if len(needed) > self.capacity:
             _drain(pending)
             raise ValueError("Expert cache capacity is smaller than the call's routes")
-        np.add.at(self.score, np.asarray(ids, dtype=np.int64), 1.0)
-        self._calls += 1
-        if self._calls % _SCORE_DECAY_EVERY == 0:
-            self.score *= _SCORE_DECAY
+        self._count_calls(ids)
         misses = [e for e in needed if e not in self.slot_of]
         self.hits += len(needed) - len(misses)
+        if self.cpu_cold and not always_install and misses:
+            resident = self.slot_expert[self.slot_expert >= 0]
+            bar = float(self.score[resident].min()) if resident.size else 0.0
+            # A cold expert only earns a slot while one is free or when its
+            # routing score beats the coldest resident; the rest of the cold
+            # tail is computed on the CPU instead of swapping in.
+            free = len(self.free)
+            install = []
+            for e in misses:
+                if free > 0 or self.score[e] >= bar:
+                    install.append(e)
+                    free = max(free - 1, 0)
+            self.misses += len(misses) - len(install)
+            misses = install
         if not misses:
             _drain(pending)
             return False
@@ -717,14 +740,22 @@ class OffloadSwitchGLU(nn.Module):
     """SwitchGLU whose experts live in an :class:`ExpertCache`."""
 
     def __init__(
-        self, glu: SwitchGLU, capacity: int, disk: _GLUStoreView, floor: int = 1
+        self,
+        glu: SwitchGLU,
+        capacity: int,
+        disk: _GLUStoreView,
+        floor: int = 1,
+        cpu_cold: bool = False,
     ):
         super().__init__()
-        self.cache = ExpertCache(glu, capacity, disk, floor)
+        self.cache = ExpertCache(glu, capacity, disk, floor, cpu_cold=cpu_cold)
         self.activation = glu.activation
         # Fetch/compute overlap in decode: the GPU stays busy while slow
         # reads of missing experts are pending.
         self._overlap = True
+        self._cpu_cold = cpu_cold and all(
+            q[2] == "affine" for q in self.cache.qparams.values()
+        )
 
     def _glu(self, x: mx.array, slots: mx.array) -> mx.array:
         c = self.cache
@@ -742,6 +773,51 @@ class OffloadSwitchGLU(nn.Module):
         rows = mx.take(flat_x, mx.array([p // k for p in pos], dtype=mx.int32), axis=0)
         slots = mx.array([self.cache.slot_of[flat[p]] for p in pos], dtype=mx.int32)
         return self._glu(mx.expand_dims(rows, (-2, -3)), slots.reshape(-1, 1))
+
+    def _cpu_qmm(self, name: str, expert: int, x: mx.array) -> mx.array:
+        c = self.cache
+        biases = c.disk.fetch(name, "biases", expert) if c.disk.has(name, "biases") else None
+        group_size, bits, mode = c.qparams[name]
+        return mx.quantized_matmul(
+            x,
+            c.disk.fetch(name, "weight", expert),
+            c.disk.fetch(name, "scales", expert),
+            biases,
+            transpose=True,
+            group_size=group_size,
+            bits=bits,
+            mode=mode,
+        )
+
+    def _glu_routes_cpu(self, flat_x: mx.array, flat: list, pos: list, k: int) -> mx.array:
+        """The cold routes' experts computed on the CPU stream.
+
+        A non-resident expert's projections run as CPU reads of the fetched
+        quantized weights, grouped so each expert is read once, on
+        ``mx.stream(mx.cpu)`` — Accelerate on macOS, the platform's CPU
+        backend elsewhere — while the resident routes' gather occupies the
+        GPU. Output rows come back in ``pos`` order, same contract as
+        :meth:`_glu_routes`. CPU kernels need not be bit-identical to
+        ``gather_qmm``; the difference is within the kernels' rounding
+        scale, which this path accepts because cold experts otherwise pay a
+        full swap-in for a handful of rows.
+        """
+        c = self.cache
+        rows = mx.take(flat_x, mx.array([p // k for p in pos], dtype=mx.int32), axis=0)
+        by_expert: dict[int, list[int]] = {}
+        for r, p in enumerate(pos):
+            by_expert.setdefault(flat[p], []).append(r)
+        parts, order = [], []
+        with mx.stream(mx.cpu):
+            for e, rs in by_expert.items():
+                xe = mx.take(rows, mx.array(rs, dtype=mx.int32), axis=0)
+                up = self._cpu_qmm("up_proj", e, xe)
+                gate = self._cpu_qmm("gate_proj", e, xe)
+                parts.append(self._cpu_qmm("down_proj", e, self.activation(up, gate)))
+                order.extend(rs)
+        out = mx.concatenate(parts, axis=0) if len(parts) > 1 else parts[0]
+        back = np.argsort(np.asarray(order), kind="stable")
+        return mx.expand_dims(mx.take(out, mx.array(back, dtype=mx.int32), axis=0), -2)
 
     def _forward_overlap(self, x: mx.array, indices: mx.array) -> mx.array:
         """Decode step that keeps the GPU busy while slow reads are pending.
@@ -780,11 +856,24 @@ class OffloadSwitchGLU(nn.Module):
             return y_hit
 
         slow = c._ensure_ids(flat, on_slow_read)
-        if y_hit is None:  # fast reads, or no resident route: one gather
+        miss_pos = [p for p, h in enumerate(hit) if not h]
+        if self._cpu_cold and miss_pos:
+            if y_hit is None and hit_pos:
+                y_hit = self._glu_routes(flat_x, flat, hit_pos, k)
+            parts = ([y_hit] if y_hit is not None else []) + [
+                self._glu_routes_cpu(flat_x, flat, miss_pos, k)
+            ]
+            y = parts[0] if len(parts) == 1 else mx.concatenate(parts)
+            seq = (hit_pos if y_hit is not None else []) + miss_pos
+            back = [0] * len(flat)  # route p's row in y
+            for row, p in enumerate(seq):
+                back[p] = row
+            out = mx.take(y, mx.array(back, dtype=mx.int32), axis=0)
+            out = out.reshape(indices.shape + (y.shape[-1],))
+        elif y_hit is None:  # fast reads, or no resident route: one gather
             out = self._glu(mx.expand_dims(x, (-2, -3)), mx.take(c.map, indices))
             out = out.squeeze(-2)
         else:
-            miss_pos = [p for p, h in enumerate(hit) if not h]
             y = mx.concatenate([y_hit, self._glu_routes(flat_x, flat, miss_pos, k)])
             back = [0] * len(flat)  # route p's row in y
             for row, p in enumerate(hit_pos + miss_pos):
@@ -804,7 +893,29 @@ class OffloadSwitchGLU(nn.Module):
             and _io_pool() is not None
         ):
             return self._forward_overlap(x, indices)
-        c.ensure(indices)
+        if self._cpu_cold and indices.size < _SORT_MIN_ROUTES and not c.warm:
+            flat_i = indices.reshape(-1).tolist()
+            miss_pos = [p for p, e in enumerate(flat_i) if e not in c.slot_of]
+            if miss_pos:
+                c._ensure_ids(flat_i)
+                hit_pos = [
+                    p for p in range(len(flat_i)) if p not in set(miss_pos)
+                ]
+                flat_x = x.reshape(-1, x.shape[-1])
+                k = indices.shape[-1]
+                parts, seq = [], []
+                if hit_pos:
+                    parts.append(self._glu_routes(flat_x, flat_i, hit_pos, k))
+                    seq += hit_pos
+                parts.append(self._glu_routes_cpu(flat_x, flat_i, miss_pos, k))
+                seq += miss_pos
+                y = parts[0] if len(parts) == 1 else mx.concatenate(parts)
+                back = [0] * len(flat_i)
+                for row, p in enumerate(seq):
+                    back[p] = row
+                out = mx.take(y, mx.array(back, dtype=mx.int32), axis=0)
+                return out.reshape(indices.shape + (y.shape[-1],))
+        c.ensure(indices, always_install=self._cpu_cold)
         slots = mx.take(c.map, indices)
         x = mx.expand_dims(x, (-2, -3))
         # Mirror the stock SwitchGLU's sort rule exactly (threshold and all):
@@ -859,7 +970,9 @@ class OffloadSwitchGLU(nn.Module):
         try:
             for n, (start, end) in enumerate(chunks):
                 chunk_ids = sorted_ids[start:end]
-                c._ensure_ids(np.unique(chunk_ids).tolist(), pending=ahead)
+                c._ensure_ids(
+                    np.unique(chunk_ids).tolist(), pending=ahead, always_install=True
+                )
                 ahead = {}
                 n_routes = end - start
                 padded_routes = n_routes
@@ -1100,6 +1213,7 @@ def apply_moe_expert_offload(
     resident_fraction: float = 0.25,
     *,
     mtp_resident: bool = False,
+    cpu_cold: bool = False,
 ) -> int:
     """Replace covered SwitchGLU instances with offloaded ones.
 
@@ -1182,7 +1296,7 @@ def apply_moe_expert_offload(
         )
         total_bytes += layer_bytes
         resident_bytes += layer_bytes * capacity // n_experts
-        new = OffloadSwitchGLU(glu, capacity, view, minimum)
+        new = OffloadSwitchGLU(glu, capacity, view, minimum, cpu_cold=cpu_cold)
         # Keep children the model reads beside the projections (mlx-lm's Muse
         # Spark holds its post-expert norm on the experts module).
         for name, child in glu.children().items():
