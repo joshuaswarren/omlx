@@ -126,8 +126,6 @@ class TestXLMRobertaReranker:
 
 
 class _FakeBackbone:
-    """Transformer backbone returning a hidden row per input position."""
-
     def __init__(self, hidden_size):
         self.hidden_size = hidden_size
         self.calls = []
@@ -138,8 +136,6 @@ class _FakeBackbone:
 
 
 class _FakeHead:
-    """lm_head recording input shapes and emitting a per-call logit row."""
-
     def __init__(self, vocab_size, last_logits):
         self.vocab_size = vocab_size
         self.last_logits = list(last_logits)
@@ -153,8 +149,6 @@ class _FakeHead:
 
 
 class _FakeCausalLM:
-    """mlx-lm shaped Model: ``.model`` backbone plus ``.lm_head``."""
-
     def __init__(self, vocab_size, last_logits, hidden_size=4):
         self.model = _FakeBackbone(hidden_size)
         self.lm_head = _FakeHead(vocab_size, last_logits)
@@ -1391,8 +1385,6 @@ class TestCausalLMSharedPrefix:
         """Forwards to a model and records the length of every token run."""
 
         class _RecordingBackbone:
-            """Backbone wrapper recording the length of every token run."""
-
             def __init__(self, backbone, runs):
                 self._backbone = backbone
                 self._runs = runs
@@ -1610,8 +1602,6 @@ class TestCausalLMScorePrecision:
         """Tiny model whose last-position logits have a given yes - no gap."""
 
         class _GapHead:
-            """lm_head whose last-position logits have a given yes - no gap."""
-
             def __init__(self, inner, gaps):
                 self.inner = inner
                 self.gaps = list(gaps)
