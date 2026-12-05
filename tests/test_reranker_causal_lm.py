@@ -125,6 +125,48 @@ class TestXLMRobertaReranker:
         assert all(batch * width <= 12 for batch, width in shapes)
 
 
+class _FakeBackbone:
+    """Transformer backbone returning a hidden row per input position."""
+
+    def __init__(self, hidden_size):
+        self.hidden_size = hidden_size
+        self.calls = []
+
+    def __call__(self, inputs, cache=None, input_embeddings=None):
+        self.calls.append(tuple(inputs.shape))
+        return mx.zeros((1, inputs.shape[1], self.hidden_size))
+
+
+class _FakeHead:
+    """lm_head recording input shapes and emitting a per-call logit row."""
+
+    def __init__(self, vocab_size, last_logits):
+        self.vocab_size = vocab_size
+        self.last_logits = list(last_logits)
+        self.calls = []
+
+    def __call__(self, hidden):
+        self.calls.append(tuple(hidden.shape))
+        rows = np.zeros((1, hidden.shape[1], self.vocab_size), dtype=np.float32)
+        rows[0, -1, :] = self.last_logits[len(self.calls) - 1]
+        return mx.array(rows)
+
+
+class _FakeCausalLM:
+    """mlx-lm shaped Model: ``.model`` backbone plus ``.lm_head``."""
+
+    def __init__(self, vocab_size, last_logits, hidden_size=4):
+        self.model = _FakeBackbone(hidden_size)
+        self.lm_head = _FakeHead(vocab_size, last_logits)
+        self.args = MagicMock(tie_word_embeddings=False)
+
+    def __call__(self, inputs, cache=None, input_embeddings=None):
+        return self.lm_head(self.model(inputs, cache=cache))
+
+    def make_cache(self):
+        return []
+
+
 class TestCausalLMReranker:
     """Tests for CausalLM reranker (e.g., Qwen3-Reranker) functionality."""
 
@@ -173,34 +215,17 @@ class TestCausalLMReranker:
         }
         model.processor = mock_tokenizer
 
-        # Mock model forward pass: return logits where "yes" > "no" for doc 0,
-        # and "no" > "yes" for doc 1
-
-        call_count = [0]
-
-        def mock_forward(input_ids, **_kwargs):
-            # CausalLM reranking passes a KV cache alongside the token run; the
-            # fresh logits below are keyed off the call order either way.
-            vocab_size = 10000
-            seq_len = input_ids.shape[1]
-            logits = mx.zeros((1, seq_len, vocab_size))
-            # Set logits at last position
-            last_pos = np.zeros(vocab_size)
-            if call_count[0] == 0:
-                # Doc 0: yes=5.0, no=0.0 → high relevance
-                last_pos[9693] = 5.0
-                last_pos[2152] = 0.0
-            else:
-                # Doc 1: yes=0.0, no=5.0 → low relevance
-                last_pos[9693] = 0.0
-                last_pos[2152] = 5.0
-            call_count[0] += 1
-            # Construct logits with the last position set
-            logits_np = np.zeros((1, seq_len, vocab_size), dtype=np.float32)
-            logits_np[0, -1, :] = last_pos
-            return mx.array(logits_np)
-
-        model.model = MagicMock(side_effect=mock_forward)
+        # Mock backbone + head: last-position logits score yes >> no for doc 0
+        # and no >> yes for doc 1.
+        vocab_size = 10000
+        last_pos_0 = np.zeros(vocab_size, dtype=np.float32)
+        last_pos_0[9693] = 5.0
+        last_pos_1 = np.zeros(vocab_size, dtype=np.float32)
+        last_pos_1[2152] = 5.0
+        model.model = _FakeCausalLM(
+            vocab_size=vocab_size,
+            last_logits=[last_pos_0, last_pos_1],
+        )
 
         result = model._rerank_causal_lm(
             "test query", ["relevant doc", "irrelevant doc"]
@@ -215,6 +240,35 @@ class TestCausalLMReranker:
         # Sorted indices: doc 0 first
         assert result.indices == [0, 1]
         assert result.total_tokens > 0
+
+    @pytest.mark.skipif(not HAS_MLX, reason="MLX not available")
+    def test_causal_lm_scores_project_only_the_last_position(self, tmp_path):
+        """The head sees one position per document, not seq_len x vocab."""
+        model_dir = self._make_model_dir(tmp_path)
+
+        model = MLXRerankerModel(str(model_dir))
+        model._is_causal_lm = True
+        model._loaded = True
+        model._token_true_id = 0
+        model._token_false_id = 1
+        model._prefix_tokens = [1, 2, 3]
+        model._suffix_tokens = [4, 5]
+        model.processor = MagicMock(
+            return_value={"input_ids": [[10, 11, 12, 13], [20, 21, 22]]}
+        )
+        fake = _FakeCausalLM(
+            vocab_size=8,
+            last_logits=[np.zeros(8, dtype=np.float32)] * 2,
+        )
+        model.model = fake
+
+        model._rerank_causal_lm("query", ["doc a", "doc b"])
+
+        # The backbone gets the full token tail; the head only ever gets a
+        # single trailing position to project.
+        assert [shape[1] for shape in fake.model.calls] == [9, 5]
+        assert fake.lm_head.calls
+        assert all(shape[1] == 1 for shape in fake.lm_head.calls)
 
     @pytest.mark.skipif(not HAS_MLX, reason="MLX not available")
     @pytest.mark.parametrize(
@@ -234,7 +288,10 @@ class TestCausalLMReranker:
         model._prefix_tokens = []
         model._suffix_tokens = []
         model.processor = MagicMock(return_value={"input_ids": [[10], [11]]})
-        model.model = MagicMock(return_value=mx.zeros((1, 1, 2)))
+        model.model = _FakeCausalLM(
+            vocab_size=2,
+            last_logits=[np.zeros(2, dtype=np.float32)] * 2,
+        )
 
         model.rerank("q", ["d1", "d2"], instruction=instruction)
 
@@ -1333,9 +1390,24 @@ class TestCausalLMSharedPrefix:
     class _RecordingModel:
         """Forwards to a model and records the length of every token run."""
 
+        class _RecordingBackbone:
+            """Backbone wrapper recording the length of every token run."""
+
+            def __init__(self, backbone, runs):
+                self._backbone = backbone
+                self._runs = runs
+
+            def __getattr__(self, name):
+                return getattr(self._backbone, name)
+
+            def __call__(self, inputs, cache=None, input_embeddings=None):
+                self._runs.append(inputs.shape[1])
+                return self._backbone(inputs, cache=cache)
+
         def __init__(self, inner):
             self.inner = inner
             self.runs: list[int] = []
+            self.model = self._RecordingBackbone(inner.model, self.runs)
 
         def __getattr__(self, name):
             # make_prompt_cache reads make_cache/layers off the model.
@@ -1537,18 +1609,31 @@ class TestCausalLMScorePrecision:
     class _GapModel:
         """Tiny model whose last-position logits have a given yes - no gap."""
 
+        class _GapHead:
+            """lm_head whose last-position logits have a given yes - no gap."""
+
+            def __init__(self, inner, gaps):
+                self.inner = inner
+                self.gaps = list(gaps)
+
+            def __call__(self, hidden):
+                vocab = self.inner.lm_head(hidden).shape[-1]
+                logits = np.zeros(
+                    hidden.shape[:-1] + (vocab,), dtype=np.float32
+                )
+                logits[0, -1, 1] = self.gaps.pop(0)
+                return mx.array(logits).astype(mx.bfloat16)
+
         def __init__(self, inner, gaps):
             self.inner = inner
-            self.gaps = list(gaps)
+            self.model = inner.model
+            self.lm_head = self._GapHead(inner, gaps)
 
         def __getattr__(self, name):
             return getattr(self.inner, name)
 
         def __call__(self, input_ids, cache=None):
-            shape = self.inner(input_ids, cache=cache).shape
-            logits = np.zeros(shape, dtype=np.float32)
-            logits[0, -1, 1] = self.gaps.pop(0)  # token 1 is "yes", 0 is "no"
-            return mx.array(logits).astype(mx.bfloat16)
+            return self.lm_head(self.model(input_ids, cache=cache))
 
     @pytest.mark.skipif(not HAS_MLX, reason="MLX not available")
     def test_score_is_the_yes_probability(self, tmp_path):
