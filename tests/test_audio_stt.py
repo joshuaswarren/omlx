@@ -260,6 +260,59 @@ class TestSTTEngineLanguageForwarding:
 
         assert result["duration"] == pytest.approx(1.5)
 
+    @pytest.mark.asyncio
+    async def test_transcribe_reads_parakeet_sentences_as_segments(self, tmp_path):
+        """Parakeet's AlignedResult exposes ``sentences``, not ``segments``."""
+        import dataclasses
+
+        @dataclasses.dataclass
+        class FakeToken:
+            text: str
+            start: float
+            end: float
+
+        @dataclasses.dataclass
+        class FakeSentence:
+            text: str
+            tokens: list
+            start: float
+            end: float
+
+        class FakeModel:
+            def generate(self, audio_path, **kwargs):
+                return SimpleNamespace(
+                    text="hello world",
+                    language="en",
+                    sentences=[
+                        FakeSentence(
+                            text="hello world",
+                            tokens=[
+                                FakeToken("hello", 0.0, 0.4),
+                                FakeToken(" world", 0.4, 0.9),
+                            ],
+                            start=0.0,
+                            end=0.9,
+                        )
+                    ],
+                )
+
+        audio_path = tmp_path / "sample.wav"
+        audio_path.write_bytes(_make_wav_bytes(duration_secs=1.0))
+        engine = STTEngine("parakeet")
+        engine._model = FakeModel()
+
+        result = await engine.transcribe(str(audio_path))
+
+        assert result["text"] == "hello world"
+        (segment,) = result["segments"]
+        assert segment["text"] == "hello world"
+        assert segment["start"] == 0.0
+        assert segment["end"] == 0.9
+        assert segment["tokens"] == [
+            {"text": "hello", "start": 0.0, "end": 0.4},
+            {"text": " world", "start": 0.4, "end": 0.9},
+        ]
+
 
 @pytest.fixture
 def server_audio_client():
