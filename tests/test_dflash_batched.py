@@ -450,6 +450,72 @@ def test_prefill_seed_binds_to_uid_and_window_slicing():
     assert drafter._request_starts["r"] == 18
 
 
+def test_prefill_seeds_bound_at_ring_slots_before_bind():
+    """seed_request must bound queued captures the way seed() does: a long
+    prefill cannot hold one chunk of captures per prompt token."""
+    raw = _captured(40, seed=6)
+
+    def rows(lo, hi):
+        return [layer[:, lo:hi] for layer in raw]
+
+    drafter = _tiny_drafter()
+    for chunk in range(0, 40, 5):
+        drafter.seed_request("p", rows(chunk, chunk + 5), position=chunk)
+        held = sum(int(s.shape[1]) for s in drafter._request_seeds["p"])
+        assert held <= drafter.ring_slots
+    drafter.bind_uid("p", 3)
+    row = drafter._rows[3]
+    assert row.fed == 40 - drafter.ring_slots
+    assert row.end == 40
+    assert row.pending_len == drafter.ring_slots
+
+    # The bound context matches seed()ing the same captures to a uid.
+    reference = _tiny_drafter()
+    reference.seed(9, rows(0, 40))
+    ref_row = reference._rows[9]
+    assert mx.array_equal(
+        mx.concatenate(row.pending, axis=1),
+        mx.concatenate(ref_row.pending, axis=1),
+    )
+    assert (row.fed, row.pending_len) == (ref_row.fed, ref_row.pending_len)
+
+
+def test_prefill_seed_bound_keeps_prefix_hit_positions():
+    """Seeds dropped before bind still count toward the row's fed position,
+    and restored prefix context drops oldest-first at bind."""
+    raw = _captured(30, seed=8)
+
+    def rows(lo, hi):
+        return [layer[:, lo:hi] for layer in raw]
+
+    tokens = list(range(50, 80))
+
+    drafter = _tiny_drafter()
+    drafter.bind_uid("a", 1)
+    row_a = drafter._row(1)
+    row_a.history, row_a.history_end = [_captured(10, seed=9)[0]], 10
+    drafter.release_request("a", tokens)
+
+    # The hit restores 10 rows; the prefill captures 20 more in chunks.
+    assert drafter.prepare_request("b", tokens, 10) == 10
+    for chunk in range(10, 30, 5):
+        drafter.seed_request("b", rows(chunk, chunk + 5), position=chunk)
+    drafter.bind_uid("b", 2)
+    row = drafter._rows[2]
+    assert row.end == 30
+    assert row.fed == 30 - drafter.ring_slots
+    assert row.pending_len == drafter.ring_slots
+
+    reference = _tiny_drafter()
+    reference.seed(9, rows(0, 30))
+    ref_row = reference._rows[9]
+    assert mx.array_equal(
+        mx.concatenate(row.pending, axis=1),
+        mx.concatenate(ref_row.pending, axis=1),
+    )
+    assert row.fed == ref_row.fed
+
+
 def _draft_one(drafter, uid, captured, anchor):
     state = SimpleNamespace(uid=uid, drafts=None, draft_lps=None, draft_accept_lps=None)
     drafter.draft([(None, state, captured, mx.array([anchor], dtype=mx.uint32), None)])
