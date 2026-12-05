@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 import asyncio
 import base64
+from collections import deque
 import functools
 import io
 import json
@@ -40,9 +41,13 @@ from omlx.engine.transformers_llm import TransformersLLMEngine, _sample
 from omlx.engine.vlm import _patch_video_processor_bug
 from omlx.engine_core import get_mlx_executor
 from omlx.engine_pool import EngineEntry, EnginePool
-from omlx.exceptions import ModelLoadingError, ModelUnavailableError
+from omlx.exceptions import (
+    ModelLoadingError,
+    ModelUnavailableError,
+    SchedulerQueueFullError,
+)
 from omlx.model_settings import ModelSettings
-from omlx.request import SamplingParams
+from omlx.request import Request, RequestOutput, SamplingParams
 from omlx.scheduler import SchedulerConfig
 from omlx.settings import GlobalSettings
 from omlx.torch_runtime import latest_transformers, torch_runtime
@@ -700,3 +705,60 @@ def test_sampling_filters_follow_the_mlx_sampler(params, history, drawn):
     generator = torch.Generator().manual_seed(0)
 
     assert {_sample(logits, params, history, generator) for _ in range(200)} == drawn
+
+
+def _runner_stub(max_num_seqs=2):
+    runner = transformers_llm._TorchRunner.__new__(transformers_llm._TorchRunner)
+    runner._incoming = deque()
+    runner._active = deque()
+    runner._aborts = set()
+    runner._max_num_seqs = max_num_seqs
+    runner.prefix_cache = None
+    return runner
+
+
+def _seq(request_id):
+    return SimpleNamespace(
+        request=SimpleNamespace(request_id=request_id, skip_cache_store=False),
+        cache=None,
+    )
+
+
+def test_transformers_runner_caps_active_at_max_num_seqs():
+    runner = _runner_stub(max_num_seqs=2)
+    runner._advance = lambda seq: None
+    for i in range(5):
+        runner._incoming.append(_seq(f"r{i}"))
+    runner._step()
+    assert len(runner._active) == 2
+    assert len(runner._incoming) == 3
+
+
+def test_transformers_runner_add_rejects_full_waiting_queue():
+    runner = _runner_stub(max_num_seqs=1)
+    for i in range(32):
+        runner._incoming.append(_seq(f"r{i}"))
+    with pytest.raises(SchedulerQueueFullError):
+        runner.add(
+            Request(
+                request_id="rX",
+                prompt="hi",
+                sampling_params=SamplingParams(),
+            )
+        )
+
+
+def test_transformers_runner_empties_cache_after_last_finish(monkeypatch):
+    runner = _runner_stub()
+    runner._incoming.append(_seq("r0"))
+    finished = RequestOutput(request_id="r0", finished=True, finish_reason="stop")
+    runner._advance = lambda seq: finished
+    empty_cache = MagicMock()
+    monkeypatch.setattr(
+        transformers_llm,
+        "torch",
+        SimpleNamespace(mps=SimpleNamespace(empty_cache=empty_cache)),
+    )
+    assert runner._step() == [finished]
+    assert not runner._active
+    empty_cache.assert_called_once_with()
