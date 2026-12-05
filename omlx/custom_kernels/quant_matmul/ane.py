@@ -6,6 +6,11 @@ import mlx.core as mx
 
 from .fast import _IMPORT_ERROR, _ext
 
+try:
+    from . import ane_accel as _accel
+except ImportError:
+    _accel = None
+
 
 def is_native_available() -> bool:
     return _ext is not None
@@ -16,7 +21,9 @@ def import_error() -> Exception | None:
 
 
 def has_symbol(name: str) -> bool:
-    return hasattr(_ext, name)
+    if hasattr(_ext, name):
+        return True
+    return _accel is not None and _accel.available() and hasattr(_accel, name)
 
 
 def _up_suffix_kwargs(
@@ -41,6 +48,19 @@ def cpu_fp16_affine_qmm_t(
     cpu_shared_resource: bool = False,
 ) -> mx.array:
     if _ext is None or not hasattr(_ext, "cpu_fp16_affine_qmm_t"):
+        if _accel is not None and _accel.available():
+            return _accel.cpu_fp16_affine_qmm_t(
+                x,
+                cpu_weight,
+                gpu_weight,
+                gpu_scales,
+                gpu_biases,
+                bits,
+                variant,
+                group_size,
+                cpu_threads,
+                cpu_shared_resource,
+            )
         raise RuntimeError("CPU/GPU fp16 hybrid qmm native kernel is unavailable")
     args = (
         x,
