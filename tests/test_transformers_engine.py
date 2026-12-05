@@ -74,6 +74,21 @@ def _pool(tmp_path: Path) -> EnginePool:
         ("rr", "reranker", {}),
         ("llm", "llm", {}),
         ("llm-4bit", "llm", mlx_4bit),
+        (
+            "llm-oqh",
+            "llm",
+            {
+                "omlx_oqh": {
+                    "version": 1,
+                    "tensors": {
+                        "language_model.layers.0.ffn.experts.w1": {
+                            "bits": 3,
+                            "block": 256,
+                        }
+                    },
+                }
+            },
+        ),
         ("jamba", "llm", {"model_type": "jamba"}),
         ("stt", "audio_stt", {}),
     ):
@@ -126,6 +141,8 @@ async def test_settings_pick_transformers_for_hugging_face_checkpoints(
         assert await _put_engine(pool, model_id, "transformers") == "transformers"
     with pytest.raises(HTTPException, match="quantized for MLX"):
         await _put_engine(pool, "llm-4bit", "transformers")
+    with pytest.raises(HTTPException, match="quantized for MLX"):
+        await _put_engine(pool, "llm-oqh", "transformers")
     with pytest.raises(HTTPException, match="jamba: Mamba1 layers"):
         await _put_engine(pool, "jamba", "transformers")
     (tmp_path / "llm" / "model.safetensors").unlink()
