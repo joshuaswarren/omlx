@@ -6,10 +6,12 @@ from types import SimpleNamespace
 
 import mlx.core as mx
 import mlx.nn as nn
+import numpy as np
 import pytest
 
 import omlx.patches.qwen35_ane_prefill as ane_patch
 from omlx.custom_kernels.quant_matmul import ane as fast
+from omlx.custom_kernels.quant_matmul import ane_accel
 from omlx.patches import qwen35_packed_linear
 
 
@@ -3516,3 +3518,58 @@ def test_tuner_floor_delegates_to_the_patch_rule():
     assert ane_tuning._min_viable_gdn_fraction(
         patch, gdn, 128
     ) == patch._min_viable_gdn_fraction(gdn, 128)
+
+
+def test_accel_pack_weights_layout():
+    matrix = np.zeros((512, 256), dtype=np.float16)
+    matrix[0, 0] = 1.0
+    matrix[511, 255] = 2.0
+    blob = np.zeros(ane_accel._WEIGHT_BYTES // 2, dtype=np.float16)
+    ane_accel._pack_weights(matrix, blob)
+    grid = blob.reshape(-1, 16384)
+    assert grid[0, 6] == 1.0
+    assert grid[15, 6 + 255 * 32 + 31] == 2.0
+    assert np.count_nonzero(blob) == 2
+
+
+def test_accel_hybrid_qmm_cpu_leg_matches_reference():
+    bits, group_size = 4, 64
+    K, cpu_n, gpu_n, M = 128, 64, 64, 3
+    mx.random.seed(0)
+    x = mx.random.normal((M, K)).astype(mx.float16)
+    cpu_w = mx.random.normal((cpu_n, K)).astype(mx.float16)
+    gpu_w, scales, biases = mx.quantize(
+        mx.random.normal((gpu_n, K)), group_size=group_size, bits=bits
+    )
+    scales = scales.astype(x.dtype)
+    biases = biases.astype(x.dtype)
+
+    got = ane_accel.cpu_fp16_affine_qmm_t(
+        x, cpu_w, gpu_w, scales, biases, bits, 8, group_size
+    )
+    y_cpu = (x.astype(mx.float32) @ cpu_w.astype(mx.float32).T).astype(x.dtype)
+    y_gpu = mx.quantized_matmul(
+        x,
+        gpu_w,
+        scales=scales,
+        biases=biases,
+        transpose=True,
+        group_size=group_size,
+        bits=bits,
+        mode="affine",
+    )
+    expected = mx.concatenate([y_cpu, y_gpu], axis=-1)
+    assert got.shape == (M, cpu_n + gpu_n)
+    assert mx.array_equal(got, expected)
+
+
+def test_accel_hybrid_qmm_rejects_bad_shapes():
+    x = mx.zeros((1, 128), dtype=mx.float16)
+    cpu_w = mx.zeros((64, 128), dtype=mx.float16)
+    gpu_w, scales, biases = mx.quantize(
+        mx.zeros((64, 128)), group_size=64, bits=4
+    )
+    with pytest.raises(RuntimeError, match="shape mismatch"):
+        ane_accel.cpu_fp16_affine_qmm_t(
+            x, cpu_w, gpu_w, scales, biases, 4, 8, 128
+        )
