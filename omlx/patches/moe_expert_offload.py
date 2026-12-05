@@ -371,7 +371,6 @@ class ExpertCache:
         floor: int = 1,
         cpu_cold: bool = False,
     ):
-        self.cpu_cold = cpu_cold
         self.n_experts = glu.gate_proj["weight"].shape[0]
         self.full_capacity = min(capacity, self.n_experts)
         # The capacity release_slots() shrinks to: the routing top-k floor.
@@ -398,6 +397,11 @@ class ExpertCache:
             )
             for name in self.projs
         }
+        # The CPU leg only exists for affine-quantized projections. On any
+        # other mode every miss must install or the GPU gather indexes -1.
+        self.cpu_cold = cpu_cold and all(
+            q[2] == "affine" for q in self.qparams.values()
+        )
         self.score = np.zeros(self.n_experts, dtype=np.float32)
         self._calls = 0
         self.hits = self.misses = 0
@@ -753,9 +757,7 @@ class OffloadSwitchGLU(nn.Module):
         # Fetch/compute overlap in decode: the GPU stays busy while slow
         # reads of missing experts are pending.
         self._overlap = True
-        self._cpu_cold = cpu_cold and all(
-            q[2] == "affine" for q in self.cache.qparams.values()
-        )
+        self._cpu_cold = self.cache.cpu_cold
 
     def _glu(self, x: mx.array, slots: mx.array) -> mx.array:
         c = self.cache

@@ -3487,6 +3487,10 @@ async def update_model_settings(
             if request.moe_expert_offload_resident_fraction is None
             else request.moe_expert_offload_resident_fraction
         )
+    if "moe_expert_offload_cpu_cold" in sent:
+        current_settings.moe_expert_offload_cpu_cold = (
+            request.moe_expert_offload_cpu_cold or False
+        )
     # SpecPrefill settings
     if "specprefill_enabled" in sent:
         current_settings.specprefill_enabled = request.specprefill_enabled or False

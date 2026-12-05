@@ -368,6 +368,20 @@ async def test_qwen_ane_prefill_settings_are_persisted():
     assert result["requires_reload"] is False
 
 
+@pytest.mark.asyncio
+async def test_moe_expert_offload_cpu_cold_is_persisted():
+    pool, _ = _failed_pool()
+    settings = ModelSettings()
+
+    await _update_settings(
+        pool,
+        settings,
+        admin_routes.ModelSettingsRequest(moe_expert_offload_cpu_cold=True),
+    )
+
+    assert settings.moe_expert_offload_cpu_cold is True
+
+
 def _idle_engine() -> MagicMock:
     engine = MagicMock()
     engine.has_active_requests.return_value = False
