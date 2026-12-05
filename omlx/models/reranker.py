@@ -1130,11 +1130,18 @@ class MLXRerankerModel:
     ) -> list[float]:
         scores = []
         cache = make_prompt_cache(self.model)
+        backbone = self.model.model
+        if self.model.args.tie_word_embeddings:
+            head = backbone.embed_tokens.as_linear
+        else:
+            head = self.model.lm_head
+        # Only the last position's yes/no logits are read; projecting every
+        # position allocates seq_len x vocab logits per document.
         for index, ids in enumerate(all_input_ids):
             tail = ids if index == 0 else ids[shared_len:]
-            logits = self.model(mx.array([tail]), cache=cache)
+            hidden = backbone(mx.array([tail]), cache=cache)
+            last_logits = head(hidden[:, -1:])[0, -1, :]
             trim_prompt_cache(cache, len(ids) - shared_len)
-            last_logits = logits[0, -1, :]
             scores.append(
                 self._yes_probability(
                     last_logits[self._token_true_id].item(),
