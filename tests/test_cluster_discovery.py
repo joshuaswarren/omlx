@@ -11,6 +11,7 @@ import json
 import logging
 import socket
 import struct
+import threading
 import time
 from types import SimpleNamespace
 
@@ -1255,8 +1256,18 @@ def test_multicast_loop_rebuilds_wedged_socket():
 
 
 def test_multicast_loop_rebuild_backoff_survives_deep_reset_count():
-    socks = [FakeSocket(), FakeSocket(), FakeSocket()]
-    service, _ = _service(socket_factory=lambda: socks.pop(0))
+    rebuilt = threading.Event()
+    socks = [FakeSocket(), FakeSocket()]
+
+    def factory():
+        sock = socks.pop(0)
+        if not socks:
+            rebuilt.set()
+        return sock
+
+    # An empty interface list keeps _send_hello from clearing the reset
+    # counter on hosts where a real "en0" resolves.
+    service, _ = _service(socket_factory=factory, interface_lister=lambda: [])
     service._consecutive_socket_resets = 1024
     service._needs_socket_reset = True
     service._last_socket_reset_at = 0.0
@@ -1265,11 +1276,7 @@ def test_multicast_loop_rebuild_backoff_survives_deep_reset_count():
 
     service.start()
     try:
-        deadline = time.time() + 5
-        while time.time() < deadline:
-            if service._consecutive_socket_resets > 1024:
-                break
-            time.sleep(0.02)
+        assert rebuilt.wait(5)
         assert service._consecutive_socket_resets == 1025
         assert service._socket is not None
         assert service.health()["multicast_loop_alive"] is True
