@@ -1046,6 +1046,32 @@ class TestPagedCacheManager:
         manager.register_tail_block(parent_hash, tail_hash, len(tokens))
         return tail_hash
 
+    def test_get_computed_blocks_does_not_reclaim_blocks_it_collected(self):
+        """A mid-walk SSD restore must not evict blocks the lookup collected."""
+        manager = PagedCacheManager(
+            block_size=2, max_blocks=3, model_name="test-model", initial_blocks=3
+        )
+
+        tokens = [1, 2, 3, 4, 5, 6]  # 3 full blocks; pool holds null + 2 free
+        hash1 = compute_block_hash(None, [1, 2], model_name="test-model")
+        hash2 = compute_block_hash(hash1, [3, 4], model_name="test-model")
+        hash3 = compute_block_hash(hash2, [5, 6], model_name="test-model")
+
+        mock_ssd = MagicMock(spec=[])
+        mock_ssd.has_block = MagicMock(
+            side_effect=lambda h: h in (hash1, hash2, hash3)
+        )
+        manager._paged_ssd_cache_manager = mock_ssd
+
+        cached_blocks, num_tokens = manager.get_computed_blocks(tokens)
+
+        assert num_tokens == 4
+        assert len(cached_blocks) == 2
+        assert cached_blocks[0].block_hash == hash1
+        assert cached_blocks[1].block_hash == hash2
+        assert cached_blocks[0].token_count == 2
+        assert cached_blocks[1].token_count == 2
+
     def test_get_computed_blocks_matches_tail_after_full_chain(self):
         """A tail under the last matched block extends the hit past the grid."""
         manager = PagedCacheManager(
