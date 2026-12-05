@@ -817,7 +817,7 @@ class OffloadSwitchGLU(nn.Module):
                 order.extend(rs)
         out = mx.concatenate(parts, axis=0) if len(parts) > 1 else parts[0]
         back = np.argsort(np.asarray(order), kind="stable")
-        return mx.expand_dims(mx.take(out, mx.array(back, dtype=mx.int32), axis=0), -2)
+        return mx.expand_dims(mx.take(out, mx.array(back, dtype=mx.int32), axis=0), (-2, -3))
 
     def _forward_overlap(self, x: mx.array, indices: mx.array) -> mx.array:
         """Decode step that keeps the GPU busy while slow reads are pending.
