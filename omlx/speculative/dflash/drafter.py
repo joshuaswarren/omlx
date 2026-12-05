@@ -141,6 +141,9 @@ class DFlashDrafter:
         self._request_seeds: dict[str, list[mx.array]] = {}
         self._request_starts: dict[str, int] = {}
         self._request_restored: dict[str, tuple[mx.array, int]] = {}
+        # Rows dropped by the pre-bind bound, as (seed rows, restored rows),
+        # so bind_uid lands fed and end where untrimmed queuing would put them.
+        self._request_dropped: dict[str, tuple[int, int]] = {}
         self._request_uids: dict[str, Any] = {}
         self._uid_requests: dict[Any, str] = {}
         # Contexts of rows the batch released, until the scheduler names
@@ -282,6 +285,45 @@ class DFlashDrafter:
             )
             if position is not None:
                 self._request_starts.setdefault(request_id, int(position))
+            self._bound_request_pending(request_id)
+
+    def _bound_request_pending(self, request_id: str) -> None:
+        # Same bound seed() applies per chunk, for rows still waiting on a
+        # uid; without it a long prefill keeps captures for every token.
+        seeds = self._request_seeds.get(request_id)
+        if not seeds:
+            return
+        restored = self._request_restored.get(request_id)
+        restored_len = int(restored[0].shape[1]) if restored is not None else 0
+        drop = (
+            restored_len + sum(int(s.shape[1]) for s in seeds) - self.ring_slots
+        )
+        if drop <= 0:
+            return
+        dropped_seeds, dropped_restored = self._request_dropped.get(
+            request_id, (0, 0)
+        )
+        if restored_len:
+            older = min(drop, restored_len)
+            ctx, start = restored
+            kept = ctx[:, older:]
+            if int(kept.shape[1]):
+                self._request_restored[request_id] = (kept, start + older)
+            else:
+                del self._request_restored[request_id]
+            dropped_restored += older
+            drop -= older
+        while drop > 0:
+            head = seeds[0]
+            if int(head.shape[1]) <= drop:
+                dropped_seeds += int(head.shape[1])
+                drop -= int(head.shape[1])
+                seeds.pop(0)
+            else:
+                seeds[0] = head[:, drop:]
+                dropped_seeds += drop
+                drop = 0
+        self._request_dropped[request_id] = (dropped_seeds, dropped_restored)
 
     def prepare_request(
         self, request_id: str, prompt_tokens: Sequence[int], cached: int
@@ -328,6 +370,7 @@ class DFlashDrafter:
                 restored_ctx,
                 cached - take,
             )
+            self._bound_request_pending(request_id)
             self._kept.move_to_end(key)
             return take
         return 0
@@ -338,6 +381,7 @@ class DFlashDrafter:
         restored = self._request_restored.pop(request_id, None)
         start = self._request_starts.pop(request_id, None)
         seeds = self._request_seeds.pop(request_id, None)
+        dropped = self._request_dropped.pop(request_id, (0, 0))
         if restored is None and not seeds and start is None:
             return
         row = self._row(uid)
@@ -348,7 +392,10 @@ class DFlashDrafter:
             row.end = start
         for seed in seeds or ():
             self._queue(row, seed)
+        if row.end is not None:
+            row.end += dropped[0]
         self._bound_pending(row)
+        row.fed += dropped[0] + dropped[1]
 
     def release_request(
         self, request_id: str, tokens: Sequence[int] | None = None
@@ -357,6 +404,7 @@ class DFlashDrafter:
         self._request_seeds.pop(request_id, None)
         self._request_starts.pop(request_id, None)
         self._request_restored.pop(request_id, None)
+        self._request_dropped.pop(request_id, None)
         uid = self._request_uids.pop(request_id, None)
         if uid is None:
             return
@@ -442,6 +490,7 @@ class DFlashDrafter:
         self._request_seeds.clear()
         self._request_starts.clear()
         self._request_restored.clear()
+        self._request_dropped.clear()
         self._kept.clear()
 
     def _remember(self, row: _RowContext, context: mx.array) -> None:

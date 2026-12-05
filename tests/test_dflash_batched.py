@@ -566,6 +566,69 @@ def test_resumed_prefill_keeps_its_first_preparation():
     assert drafter._rows[2].end == 6
 
 
+def test_prefill_seeds_stay_bounded_until_bind():
+    """Chunks beyond ring_slots drop their oldest rows as they arrive, and
+    binding lands the same fed, end and context as untrimmed queuing."""
+    raw = _captured(24, seed=11)
+    def rows(lo, hi):
+        return [layer[:, lo:hi] for layer in raw]
+
+    drafter = _tiny_drafter()
+    for lo in range(0, 20, 4):
+        drafter.seed_request(
+            "a", rows(lo, lo + 4), position=0 if lo == 0 else None
+        )
+        pending_len = sum(
+            int(s.shape[1]) for s in drafter._request_seeds["a"]
+        )
+        assert pending_len <= drafter.ring_slots
+
+    drafter.bind_uid("a", 3)
+    row = drafter._rows[3]
+    assert row.pending_len == drafter.ring_slots
+    assert row.fed == 20 - drafter.ring_slots
+    assert row.end == 20
+
+    reference = _tiny_drafter()
+    reference.seed(9, rows(0, 20))
+    ref_row = reference._rows[9]
+    assert row.fed == ref_row.fed
+    assert mx.array_equal(
+        mx.concatenate(row.pending, axis=1),
+        mx.concatenate(ref_row.pending, axis=1),
+    ).item()
+
+
+def test_prefill_bound_drops_restored_context_before_seeds():
+    """A prefix-hit restore is the oldest context, so the bound trims it
+    before any captured rows."""
+    raw = _captured(24, seed=13)
+    def rows(lo, hi):
+        return [layer[:, lo:hi] for layer in raw]
+    tokens = list(range(50, 70))
+
+    drafter = _tiny_drafter()
+    drafter.bind_uid("a", 1)
+    row = drafter._row(1)
+    row.history, row.history_end = [mx.random.normal((1, 10, 64))], 10
+    drafter.release_request("a", tokens)
+
+    # Restored context covers positions 0..8 (9 rows, inside the window).
+    assert drafter.prepare_request("b", tokens, 9) == 9
+    for lo in (9, 13, 17):
+        drafter.seed_request(
+            "b", rows(lo, lo + 4), position=9 if lo == 9 else None
+        )
+    assert "b" not in drafter._request_restored
+    assert sum(int(s.shape[1]) for s in drafter._request_seeds["b"]) == 11
+
+    drafter.bind_uid("b", 2)
+    row = drafter._rows[2]
+    assert row.fed == 10  # 9 restored rows plus 1 seed row dropped
+    assert row.end == 21
+    assert row.pending_len == drafter.ring_slots
+
+
 def test_fully_cached_prompt_binds_at_its_cached_position():
     """With every prompt token but the last cached and no kept context, the
     row still starts at the cached position, so it can be kept later."""
