@@ -8628,13 +8628,52 @@ async def get_recommended_models(
         raise HTTPException(status_code=502, detail=str(e))
 
 
+def _macos_available_disk_bytes(path: Path) -> int | None:
+    """Bytes usable for new data on the volume, counting APFS purgeable space.
+
+    statfs ``f_bavail`` excludes purgeable space the system frees on demand;
+    ``NSURLVolumeAvailableCapacityForImportantUsageKey`` counts it. The JXA
+    ObjC bridge reaches Foundation without a PyObjC dependency.
+    """
+    try:
+        result = subprocess.run(
+            [
+                "osascript",
+                "-l",
+                "JavaScript",
+                "-e",
+                'ObjC.import("Foundation");'
+                f"var u=$.NSURL.fileURLWithPath({json.dumps(str(path))});"
+                "var v=u.resourceValuesForKeysError("
+                "$([$.NSURLVolumeAvailableCapacityForImportantUsageKey]),null);"
+                "v.objectForKey("
+                "$.NSURLVolumeAvailableCapacityForImportantUsageKey"
+                ").longLongValue;",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    try:
+        return int(result.stdout.strip())
+    except ValueError:
+        return None
+
+
 def _free_disk_bytes(path: str | Path) -> int:
     """Free bytes on the volume holding `path` (or its nearest existing parent)."""
     try:
         check_path = Path(path).expanduser().resolve()
         while not check_path.exists() and check_path.parent != check_path:
             check_path = check_path.parent
-        return shutil.disk_usage(check_path).free
+        free = shutil.disk_usage(check_path).free
+        if sys.platform == "darwin":
+            available = _macos_available_disk_bytes(check_path)
+            if available is not None:
+                return available
+        return free
     except OSError:
         return 0
 
