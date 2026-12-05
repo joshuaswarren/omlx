@@ -2698,6 +2698,51 @@ class TestGgufDiscovery:
         assert info["directory"] == str(repo)
         assert info["projectors"] == ["mmproj-BF16.gguf"]
 
+    def test_projector_beside_split_variant_parts_is_paired(
+        self, tmp_path, write_gguf
+    ):
+        repo = tmp_path / "models" / "unsloth"
+        variant = repo / "UD-Q4_K_XL"
+        prefix = "unsloth-UD-Q4_K_XL"
+        for index in (1, 2):
+            write_gguf(
+                variant / f"{prefix}-{index:05d}-of-00002.gguf", QWEN_GGUF
+            )
+        write_gguf(variant / "mmproj-BF16.gguf", PROJECTOR_GGUF)
+
+        models = gguf.find_models(repo)
+
+        assert [model.model_id for model in models] == [prefix]
+        assert [path.name for path in models[0].projectors] == ["mmproj-BF16.gguf"]
+        discovered = discover_models(tmp_path / "models", tmp_path / "gguf")
+        info = gguf.source_info(discovered[prefix].model_path)
+        assert info["projectors"] == ["mmproj-BF16.gguf"]
+
+    def test_same_named_projectors_in_two_variants_do_not_collide(
+        self, tmp_path, write_gguf
+    ):
+        repo = tmp_path / "models" / "unsloth"
+        for variant_name, prefix in (
+            ("UD-Q4_K_XL", "unsloth-UD-Q4_K_XL"),
+            ("UD-Q8_K_XL", "unsloth-UD-Q8_K_XL"),
+        ):
+            for index in (1, 2):
+                write_gguf(
+                    repo / variant_name / f"{prefix}-{index:05d}-of-00002.gguf",
+                    QWEN_GGUF,
+                )
+            write_gguf(repo / variant_name / "mmproj-BF16.gguf", PROJECTOR_GGUF)
+
+        models = gguf.find_models(repo)
+
+        for model in models:
+            assert [path.parent for path in model.projectors] == [
+                model.parts[0].parent
+            ]
+            folder = gguf.prepare_model_folder(model, tmp_path / "gguf")
+            config = json.loads((folder / "config.json").read_text())
+            assert config["omlx_gguf"]["projectors"] == ["mmproj-BF16.gguf"]
+
     @pytest.mark.parametrize(
         "parts, complete",
         [

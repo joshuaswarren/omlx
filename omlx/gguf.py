@@ -261,12 +261,19 @@ def _variant_ggufs(folder: Path) -> list[Path]:
         variants = sorted(path for path in folder.iterdir() if path.is_dir())
     except OSError:
         return []
-    return [
-        path
-        for variant in variants
-        for path in _root_ggufs(variant)
-        if is_split_variant(f"{variant.name}/{path.name}")
-    ]
+    files = []
+    for variant in variants:
+        roots = _root_ggufs(variant)
+        parts = [
+            path
+            for path in roots
+            if is_split_variant(f"{variant.name}/{path.name}")
+        ]
+        if not parts:
+            continue
+        files.extend(parts)
+        files.extend(path for path in roots if file_kind(path.name) == "mmproj")
+    return files
 
 
 def _model_ggufs(folder: Path) -> list[Path]:
@@ -293,12 +300,18 @@ def find_models(folder: Path) -> list[GgufModel]:
     """
     files = _model_ggufs(folder)
     groups = split_file_groups([path.relative_to(folder).as_posix() for path in files])
-    projectors = tuple(
-        sorted(
-            (path for path in files if file_kind(path.name) == "mmproj"),
-            key=lambda path: projector_rank(path.name),
+    projectors_by_dir: dict[Path, list[Path]] = {}
+    for path in files:
+        if file_kind(path.name) == "mmproj":
+            projectors_by_dir.setdefault(path.parent, []).append(path)
+    for paths in projectors_by_dir.values():
+        paths.sort(key=lambda path: projector_rank(path.name))
+
+    def projectors_for(directory: Path) -> tuple[Path, ...]:
+        # A variant-local projector wins; the repo root's is shared otherwise.
+        return tuple(
+            projectors_by_dir.get(directory) or projectors_by_dir.get(folder, ())
         )
-    )
     split_parts: dict[str, list[Path]] = {}
     models: list[GgufModel] = []
     for path in files:
@@ -310,7 +323,7 @@ def find_models(folder: Path) -> list[GgufModel]:
             split_parts.setdefault(group, []).append(path)
             continue
         models.append(
-            GgufModel(path.name[: -len(".gguf")], (path,), projectors, folder)
+            GgufModel(path.name[: -len(".gguf")], (path,), projectors_for(path.parent), folder)
         )
     for group, parts in split_parts.items():
         prefix = group.rsplit("/", 1)[-1]
@@ -328,7 +341,7 @@ def find_models(folder: Path) -> list[GgufModel]:
                 count,
             )
             continue
-        models.append(GgufModel(prefix, tuple(parts), projectors, folder))
+        models.append(GgufModel(prefix, tuple(parts), projectors_for(parts[0].parent), folder))
     return sorted(models, key=lambda model: model.model_id)
 
 
