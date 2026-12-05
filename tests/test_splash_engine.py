@@ -1338,6 +1338,81 @@ class TestRequestTranslation:
         assert "thinking_token_budget" not in body
 
 
+class _TemplateTokenizer:
+    def __init__(self):
+        self.template_calls: list[dict] = []
+        self.encode_calls: list[dict] = []
+
+    def apply_chat_template(self, messages, tools=None, **kwargs):
+        self.template_calls.append({"messages": messages, "tools": tools, **kwargs})
+        text = "".join(
+            f"<{m['role']}>{m['content']}<{m['role']}>" for m in messages
+        )
+        if kwargs.get("tokenize"):
+            return [ord(c) for c in text]
+        return text
+
+    def encode(self, text, add_special_tokens=True):
+        self.encode_calls.append(
+            {"text": text, "add_special_tokens": add_special_tokens}
+        )
+        return [ord(c) for c in text]
+
+
+class TestChatTokenize:
+    async def test_tokenize_chat_returns_the_rendered_prompt_ids(self, tmp_path):
+        engine = _engine(tmp_path)
+        engine._loaded = True
+        engine._tokenizer = _TemplateTokenizer()
+        messages = [
+            {"role": "system", "content": "be brief"},
+            {"role": "user", "content": "hi"},
+        ]
+
+        ids = await engine.tokenize_chat(
+            messages, chat_template_kwargs={"reasoning_effort": "xhigh"}
+        )
+
+        call = engine._tokenizer.template_calls[0]
+        assert call["messages"] == [
+            {"role": "system", "content": "be brief"},
+            {"role": "user", "content": "hi"},
+        ]
+        assert call["add_generation_prompt"] is True
+        assert call["tokenize"] is True
+        assert ids == [
+            ord(c)
+            for c in "<system>be brief<system><user>hi<user>"
+        ]
+
+    async def test_tokenize_chat_partial_and_special_token_variants(self, tmp_path):
+        engine = _engine(tmp_path)
+        engine._loaded = True
+        engine._tokenizer = _TemplateTokenizer()
+        messages = [
+            {"role": "user", "content": "hi"},
+            {"role": "assistant", "content": "working"},
+        ]
+
+        ids = await engine.tokenize_chat(
+            messages, is_partial=True, add_special_tokens=False
+        )
+
+        call = engine._tokenizer.template_calls[0]
+        assert call["add_generation_prompt"] is False
+        assert call["continue_final_message"] is True
+        assert call["tokenize"] is False
+        assert engine._tokenizer.encode_calls == [
+            {
+                "text": "<user>hi<user><assistant>working<assistant>",
+                "add_special_tokens": False,
+            }
+        ]
+        assert ids == [
+            ord(c) for c in "<user>hi<user><assistant>working<assistant>"
+        ]
+
+
 # -- streaming -------------------------------------------------------------------
 
 

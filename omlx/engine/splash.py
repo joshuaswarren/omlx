@@ -43,7 +43,7 @@ from typing import Any
 import httpx
 from transformers import AutoTokenizer
 
-from ..api.utils import _consolidate_system_messages
+from ..api.utils import _consolidate_system_messages, detect_and_strip_partial
 from ..exceptions import InvalidRequestError
 from ..gguf import SPLIT_VARIANT, tensor_bytes
 from ..oqh.format import is_oqh_config
@@ -1831,6 +1831,61 @@ class SplashEngine(BaseEngine):
         return sum(
             len(self._tokenizer.encode(_text_of(m.get("content")))) for m in messages
         )
+
+    async def tokenize_chat(
+        self,
+        messages: list[dict[str, Any]],
+        tools: list[dict] | None = None,
+        chat_template_kwargs: dict[str, Any] | None = None,
+        is_partial: bool | None = None,
+        add_generation_prompt: bool | None = None,
+        add_special_tokens: bool | None = None,
+    ) -> list[int]:
+        if not self._loaded:
+            await self.start()
+        if is_partial is None:
+            is_partial = detect_and_strip_partial(messages)
+        else:
+            for msg in messages:
+                msg.pop("partial", None)
+        messages = _consolidate_system_messages(messages)
+        generation_prompt = (
+            not is_partial
+            if add_generation_prompt is None
+            else add_generation_prompt
+        )
+        template = dict(chat_template_kwargs or {})
+        attempts = (
+            template,
+            {k: v for k, v in template.items() if k != "reasoning_effort"},
+        )
+        for index, attempt in enumerate(attempts):
+            try:
+                rendered = self._tokenizer.apply_chat_template(
+                    messages,
+                    tools=tools,
+                    add_generation_prompt=generation_prompt,
+                    tokenize=add_special_tokens is None,
+                    **attempt,
+                    **({"continue_final_message": True} if is_partial else {}),
+                )
+                if add_special_tokens is None:
+                    return list(
+                        rendered["input_ids"]
+                        if hasattr(rendered, "keys")
+                        else rendered
+                    )
+                return list(
+                    self._tokenizer.encode(
+                        rendered, add_special_tokens=add_special_tokens
+                    )
+                )
+            except Exception:  # an effort value this template rejects
+                if index + 1 == len(attempts):
+                    raise
+                logger.debug(
+                    "Splash: chat template tokenize failed", exc_info=True
+                )
 
     # -- plain completions -----------------------------------------------------------
 
