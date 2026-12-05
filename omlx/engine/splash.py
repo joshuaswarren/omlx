@@ -1848,26 +1848,31 @@ class SplashEngine(BaseEngine):
         else:
             for msg in messages:
                 msg.pop("partial", None)
-        messages = _consolidate_system_messages(messages)
-        generation_prompt = (
-            not is_partial
-            if add_generation_prompt is None
-            else add_generation_prompt
-        )
-        template = dict(chat_template_kwargs or {})
+        template_kwargs = {
+            "add_generation_prompt": (
+                not is_partial
+                if add_generation_prompt is None
+                else add_generation_prompt
+            ),
+            "tokenize": add_special_tokens is None,
+        }
+        if is_partial:
+            template_kwargs["continue_final_message"] = True
+        if tools:
+            template_kwargs["tools"] = tools
+        template_kwargs.update(chat_template_kwargs or {})
         attempts = (
-            template,
-            {k: v for k, v in template.items() if k != "reasoning_effort"},
+            template_kwargs,
+            {
+                k: v
+                for k, v in template_kwargs.items()
+                if k != "reasoning_effort"
+            },
         )
         for index, attempt in enumerate(attempts):
             try:
                 rendered = self._tokenizer.apply_chat_template(
-                    messages,
-                    tools=tools,
-                    add_generation_prompt=generation_prompt,
-                    tokenize=add_special_tokens is None,
-                    **attempt,
-                    **({"continue_final_message": True} if is_partial else {}),
+                    messages, **attempt
                 )
                 if add_special_tokens is None:
                     return list(

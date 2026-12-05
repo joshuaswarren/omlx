@@ -1412,6 +1412,23 @@ class TestChatTokenize:
             ord(c) for c in "<user>hi<user><assistant>working<assistant>"
         ]
 
+    async def test_tokenize_chat_keeps_prepared_order_and_kwargs(self, tmp_path):
+        engine = _engine(tmp_path)
+        engine._loaded = True
+        engine._tokenizer = _TemplateTokenizer()
+        messages = [
+            {"role": "user", "content": "hi"},
+            {"role": "system", "content": "mid"},
+        ]
+
+        await engine.tokenize_chat(
+            messages, chat_template_kwargs={"add_generation_prompt": False}
+        )
+
+        call = engine._tokenizer.template_calls[0]
+        assert call["messages"] == messages
+        assert call["add_generation_prompt"] is False
+
 
 # -- streaming -------------------------------------------------------------------
 
