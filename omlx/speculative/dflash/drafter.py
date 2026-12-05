@@ -288,12 +288,8 @@ class DFlashDrafter:
             self._bound_request_pending(request_id)
 
     def _bound_request_pending(self, request_id: str) -> None:
-        """Keep a waiting request's queued rows inside ``ring_slots``.
-
-        ``seed()`` bounds its row after every chunk; this is the same bound
-        for rows still waiting on a uid. Without it a long prefill holds
-        captures for every prompt token until ``bind_uid`` trims them.
-        """
+        # Same bound seed() applies per chunk, for rows still waiting on a
+        # uid; without it a long prefill keeps captures for every token.
         seeds = self._request_seeds.get(request_id)
         if not seeds:
             return

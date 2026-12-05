@@ -570,7 +570,8 @@ def test_prefill_seeds_stay_bounded_until_bind():
     """Chunks beyond ring_slots drop their oldest rows as they arrive, and
     binding lands the same fed, end and context as untrimmed queuing."""
     raw = _captured(24, seed=11)
-    rows = lambda lo, hi: [layer[:, lo:hi] for layer in raw]  # noqa: E731
+    def rows(lo, hi):
+        return [layer[:, lo:hi] for layer in raw]
 
     drafter = _tiny_drafter()
     for lo in range(0, 20, 4):
@@ -602,7 +603,8 @@ def test_prefill_bound_drops_restored_context_before_seeds():
     """A prefix-hit restore is the oldest context, so the bound trims it
     before any captured rows."""
     raw = _captured(24, seed=13)
-    rows = lambda lo, hi: [layer[:, lo:hi] for layer in raw]  # noqa: E731
+    def rows(lo, hi):
+        return [layer[:, lo:hi] for layer in raw]
     tokens = list(range(50, 70))
 
     drafter = _tiny_drafter()
