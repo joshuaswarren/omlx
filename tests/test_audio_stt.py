@@ -9,6 +9,7 @@ tests build a tiny local checkpoint. Integration tests (marked
 @pytest.mark.slow) need a real model.
 """
 
+import dataclasses
 import io
 import json
 import wave
@@ -263,8 +264,6 @@ class TestSTTEngineLanguageForwarding:
     @pytest.mark.asyncio
     async def test_transcribe_reads_parakeet_sentences_as_segments(self, tmp_path):
         """Parakeet's AlignedResult exposes ``sentences``, not ``segments``."""
-        import dataclasses
-
         @dataclasses.dataclass
         class FakeToken:
             text: str
