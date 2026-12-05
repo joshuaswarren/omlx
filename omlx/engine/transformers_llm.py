@@ -64,7 +64,7 @@ from ..engine_core import (
     get_mlx_executor,
     get_torch_executor,
 )
-from ..exceptions import InvalidRequestError
+from ..exceptions import InvalidRequestError, SchedulerQueueFullError
 from ..output_collector import RequestOutputCollector
 from ..prefill_boundaries import clamp_prefill_chunk_to_boundary
 from ..request import Request, RequestOutput, SamplingParams
@@ -519,6 +519,7 @@ class _TorchRunner:
         self._layout = layout
         self._model_path = model_path
         self._step_size = config.prefill_step_size
+        self._max_num_seqs = max(1, config.max_num_seqs)
         self._image_processor = processor.image_processor if processor else None
         text_config = model.config.get_text_config()
         self._bidirectional_images = (
@@ -565,6 +566,12 @@ class _TorchRunner:
         return [seq.request.request_id for seq in (*self._incoming, *self._active)]
 
     def add(self, request: Request) -> None:
+        max_waiting = max(self._max_num_seqs * 4, 32)
+        if len(self._incoming) >= max_waiting:
+            raise SchedulerQueueFullError(
+                current_depth=len(self._incoming),
+                max_depth=max_waiting,
+            )
         params = request.sampling_params
         unsupported = [
             name
@@ -645,8 +652,8 @@ class _TorchRunner:
     def _step(self) -> list[RequestOutput]:
         while self._aborts:
             self._drop(self._aborts.pop())
-        self._active.extend(self._incoming)
-        self._incoming.clear()
+        while self._incoming and len(self._active) < self._max_num_seqs:
+            self._active.append(self._incoming.popleft())
         if not self._active:
             return []
         self._active.rotate(-1)
@@ -669,8 +676,8 @@ class _TorchRunner:
                 )
             ]
         if output is not None and output.finished:
-            self._finish(seq)
             self._active.pop()
+            self._finish(seq)
         return [output] if output is not None else []
 
     def _drop(self, request_id: str) -> None:
