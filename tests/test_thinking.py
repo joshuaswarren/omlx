@@ -1,11 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
 """Tests for thinking/reasoning content parser."""
 
-import pytest
-
 from types import SimpleNamespace
 
-from omlx.api.thinking import ThinkingParser, extract_thinking
+import pytest
+
+from omlx.api.thinking import ThinkingParser, extract_thinking, leading_thinking_only
 from omlx.api.tool_calling import ToolCallStreamFilter
 
 class TestExtractThinking:
@@ -578,3 +578,20 @@ def test_quoted_tool_call_marker_in_thinking_still_recovers_content():
         has_tool_calls=thinking_filter.call_markup_seen
     )
     assert content_delta == "The tag <tool_call> is how calls look."
+
+
+def test_qwen3_keeps_quoted_think_tags_in_the_answer():
+    qwen = SimpleNamespace(
+        think_start="<think>", name_or_path="Jundot/Qwen3.8-Flash-Next-oQ4e-mtp"
+    )
+    other = SimpleNamespace(
+        think_start="<think>", name_or_path="mlx-community/DeepSeek-V4.1-Flash"
+    )
+    assert leading_thinking_only(qwen)
+    assert not leading_thinking_only(other)
+    answer = "BEFORE\npattern = re.compile(r'<think>.*?</think>', re.S)\nAFTER"
+    text = "<think>\nplan\n</think>\n\n" + answer
+    assert extract_thinking(text, leading_only=leading_thinking_only(qwen)) == (
+        "plan",
+        answer,
+    )
