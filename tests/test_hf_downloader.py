@@ -1327,6 +1327,41 @@ class TestHFDownloaderRoutes:
         assert result["disk"]["model_dir"] == str(tmp_path / "models")
         assert result["disk"]["free_bytes"] > 0
 
+    def test_free_disk_bytes_counts_purgeable_space_on_macos(
+        self, monkeypatch, tmp_path
+    ):
+        # statfs hides APFS purgeable space; the Foundation probe counts it.
+        monkeypatch.setattr(
+            admin_routes.shutil,
+            "disk_usage",
+            lambda p: SimpleNamespace(free=40 * 1024**3),
+        )
+        monkeypatch.setattr(admin_routes.sys, "platform", "darwin")
+
+        def fake_run(cmd, **kwargs):
+            return SimpleNamespace(stdout="362202001408\n")
+
+        monkeypatch.setattr(admin_routes.subprocess, "run", fake_run)
+
+        assert admin_routes._free_disk_bytes(tmp_path) == 362202001408
+
+    def test_free_disk_bytes_falls_back_to_statfs_when_probe_fails(
+        self, monkeypatch, tmp_path
+    ):
+        monkeypatch.setattr(admin_routes.sys, "platform", "darwin")
+        monkeypatch.setattr(
+            admin_routes.shutil,
+            "disk_usage",
+            lambda p: SimpleNamespace(free=12345),
+        )
+
+        def raising_run(cmd, **kwargs):
+            raise OSError("osascript missing")
+
+        monkeypatch.setattr(admin_routes.subprocess, "run", raising_run)
+
+        assert admin_routes._free_disk_bytes(tmp_path) == 12345
+
     @pytest.mark.asyncio
     async def test_list_models(self, model_dir_with_models):
         """Test the list_hf_models endpoint logic."""
