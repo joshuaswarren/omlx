@@ -21,11 +21,11 @@ class BatchPolicy:
     def __init__(self, uids, max_depth, *, fixed=False):
         self.uids = tuple(uids)
         self.max_depth = max(1, max_depth)
-        self.cur = self.max_depth
         # A fixed policy drafts max_depth every cycle: no ordinary-decode
         # calibration, no depth search and no parking. A fixed MTP depth and
         # a block drafter that verifies its whole block use it.
         self.fixed = bool(fixed)
+        self.cur = self.max_depth if self.fixed else self._ceiling()
         self.standard = deque(maxlen=8)
         self.standard_warmup = 2
         self.costs = {}
@@ -43,6 +43,12 @@ class BatchPolicy:
         self.finished_at = None
         self.last_mode = None
         self._timing_interrupted = False
+
+    def _ceiling(self):
+        # Deep drafts only amortize at larger cohorts. A cohort of one or
+        # two rows stays in the singleton regime: draft depths one to
+        # three, and it is never parked (see should_park).
+        return self.max_depth if len(self.uids) > 2 else min(self.max_depth, 3)
 
     def interrupt_timing(self):
         self._timing_interrupted = True
@@ -78,7 +84,7 @@ class BatchPolicy:
                 self.last_seen.clear()
                 self.acceptance = [_PRIOR] * self.max_depth
                 self.reached = [0] * self.max_depth
-                self.cur = self.max_depth
+                self.cur = self._ceiling()
                 self.losing = 0
 
     def score(self, depth):
@@ -112,7 +118,7 @@ class BatchPolicy:
         self.costs.setdefault(depth, deque(maxlen=8)).append(max(1e-6, milliseconds))
         self.last_seen[depth] = self.elapsed_ms
         pending = [
-            d for d in range(self.max_depth, 0, -1) if len(self.costs.get(d, ())) < 3
+            d for d in range(self._ceiling(), 0, -1) if len(self.costs.get(d, ())) < 3
         ]
         if pending:
             self.cur = pending[0]
@@ -137,7 +143,12 @@ class BatchPolicy:
                 self.last_probe_ms = self.elapsed_ms
 
     def should_park(self):
-        return not self.fixed and (self.losing >= 16 or self.clear_losing >= 4)
+        # Cohorts of one or two rows stay in the singleton MTP regime and
+        # are never parked: at that size the park machinery costs more than
+        # the clearest loss it can avert (see _ceiling).
+        return not self.fixed and len(self.uids) > 2 and (
+            self.losing >= 16 or self.clear_losing >= 4
+        )
 
     def park(self):
         self.start_parked(self.cooldown)

@@ -3636,8 +3636,9 @@ def test_batch_cost_parking_and_reentry_preserve_tokens(monkeypatch, caplog):
     monkeypatch.setattr(BatchPolicy, "observe_mtp", measured_mtp)
     monkeypatch.setattr(BatchPolicy, "park", short_cooldown)
     model = CountingModel()
-    prompts = [[1] * 2, [1] * 3]
-    limits = [90, 90]
+    # Four rows: cohorts of one or two rows are never parked.
+    prompts = [[1] * 2, [1] * 3, [1] * 4, [1] * 2]
+    limits = [90, 90, 90, 90]
     model._omlx_mtp_decode_enabled = False
     expected, _ = generate(model, prompts, limits)
     model._omlx_mtp_decode_enabled = True
@@ -5767,6 +5768,30 @@ def test_same_acceptance_can_win_at_two_rows_and_lose_at_four():
     assert not two.should_park()
     assert four.should_park()
 
+
+def test_two_row_cohort_never_parks_and_caps_depth():
+    """A one- or two-row cohort stays in the singleton MTP regime: it is
+    never parked, and it explores draft depths one to three only."""
+    two = calibrated(batch=2, depth=7)
+    four = calibrated(batch=4, depth=7)
+    seen = set()
+    for _ in range(30):
+        seen.add(two.cur)
+        # A clear loss by score in both cohorts.
+        two.observe_mtp(two.cur, [two.cur] * 2, 90, stable=True)
+        four.observe_mtp(four.cur, [four.cur] * 4, 180, stable=True)
+    assert seen <= {1, 2, 3}
+    assert not two.should_park()
+    assert four.should_park()
+
+
+def test_fixed_policy_keeps_its_draft_depth_at_two_rows():
+    """A fixed-depth policy at one or two rows still drafts its pinned
+    depth; the singleton-regime ceiling only bounds searched depths."""
+    fixed = BatchPolicy(range(2), 5, fixed=True)
+    assert fixed.cur == 5
+    fixed.observe_mtp(5, [5, 5], 90, stable=True)
+    assert fixed.cur == 5
 
 def test_cost_includes_scheduler_interval_but_not_a_mode_transition():
     policy = calibrated()
