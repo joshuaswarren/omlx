@@ -126,22 +126,33 @@ struct AppConfig: Sendable, Equatable, Codable {
         }
     }
 
-    static func httpURL(host: String, port: Int, path: String = "") -> URL? {
+    static func httpURL(host: String, port: Int, path: String = "", scheme: String = "http") -> URL? {
         let urlHost = normalizedURLHost(host)
         let urlPath = path.isEmpty ? "" : (path.hasPrefix("/") ? path : "/" + path)
         if urlHost.contains(":") {
             let escapedHost = urlHost.replacingOccurrences(of: "%", with: "%25")
-            return URL(string: "http://[\(escapedHost)]:\(port)\(urlPath)")
+            return URL(string: "\(scheme)://[\(escapedHost)]:\(port)\(urlPath)")
         }
 
         var comps = URLComponents()
-        comps.scheme = "http"
+        comps.scheme = scheme
         comps.host = urlHost
         comps.port = port
         if !urlPath.isEmpty {
             comps.path = urlPath
         }
         return comps.url
+    }
+
+    /// The `ws://` form of `httpURL` (`wss://` when `scheme` is `https`), for WebSocket endpoints.
+    static func webSocketURL(host: String, port: Int, path: String,
+                             query: [URLQueryItem] = [], scheme: String = "http") -> URL? {
+        guard let url = httpURL(host: host, port: port, path: path, scheme: scheme),
+              var components = URLComponents(url: url, resolvingAgainstBaseURL: false)
+        else { return nil }
+        components.scheme = scheme.lowercased() == "https" ? "wss" : "ws"
+        if !query.isEmpty { components.queryItems = query }
+        return components.url
     }
 
     var baseURL: URL? {
@@ -358,6 +369,30 @@ struct AppConfig: Sendable, Equatable, Codable {
         try out.write(to: url, options: [.atomic])
     }
 
+    /// Update only the endpoint while Python is stopped, preserving other settings.
+    static func saveServerEndpoint(
+        basePath: String, host: String? = nil, port: Int? = nil
+    ) throws {
+        let url = settingsURL(basePath: basePath)
+        var json: [String: Any] = [:]
+        if FileManager.default.fileExists(atPath: url.path) {
+            let data = try Data(contentsOf: url)
+            guard let existing = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+                throw CocoaError(.fileReadCorruptFile)
+            }
+            json = existing
+        }
+        var server = (json["server"] as? [String: Any]) ?? [:]
+        if let host { server["host"] = host }
+        if let port { server["port"] = port }
+        json["server"] = server
+        try FileManager.default.createDirectory(
+            at: url.deletingLastPathComponent(), withIntermediateDirectories: true
+        )
+        let data = try JSONSerialization.data(withJSONObject: json, options: [.prettyPrinted])
+        try data.write(to: url, options: [.atomic])
+    }
+
     // MARK: - Internal
 
     /// Subset of `<basePath>/settings.json` we project into AppConfig.
@@ -375,7 +410,7 @@ struct AppConfig: Sendable, Equatable, Codable {
         try readSettings(basePath: basePath)
     }
 
-    private static func readSettings(basePath: String) throws -> ServerSettingsSlice {
+    static func readSettings(basePath: String) throws -> ServerSettingsSlice {
         let url = settingsURL(basePath: basePath)
         guard FileManager.default.fileExists(atPath: url.path) else {
             return ServerSettingsSlice()

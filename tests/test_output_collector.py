@@ -16,11 +16,21 @@ Note: Uses pytest-asyncio for async tests.
 """
 
 import asyncio
+from dataclasses import fields
 
 import pytest
 
 from omlx.output_collector import RequestOutputCollector, RequestStreamState
 from omlx.request import RequestOutput
+
+
+async def _wait_for_waiting_consumers(expected: int, timeout: float = 1.0):
+    """Wait until the collector counter reflects a scheduled waiter."""
+    deadline = asyncio.get_running_loop().time() + timeout
+    while RequestOutputCollector._waiting_consumers != expected:
+        if asyncio.get_running_loop().time() >= deadline:
+            raise AssertionError("Timed out waiting for output collector waiter")
+        await asyncio.sleep(0)
 
 
 class TestRequestStreamState:
@@ -297,8 +307,7 @@ class TestRequestOutputCollectorGet:
         # Start get task
         task = asyncio.create_task(get_with_delay())
 
-        # Give time for task to start waiting
-        await asyncio.sleep(0.01)
+        await _wait_for_waiting_consumers(initial_count + 1)
 
         # Check counter incremented
         assert RequestOutputCollector._waiting_consumers > initial_count
@@ -352,6 +361,7 @@ class TestRequestOutputCollectorMergeOutputs:
             new_text="Hello ",
             output_token_ids=[100, 101],
             completion_tokens=2,
+            logprobs=["lp100", "lp101"],
         )
         new = RequestOutput(
             request_id="test-001",
@@ -359,11 +369,13 @@ class TestRequestOutputCollectorMergeOutputs:
             new_text="world",
             output_token_ids=[100, 101, 102],
             completion_tokens=3,
+            logprobs=["lp102"],
         )
 
         result = collector._merge_outputs(existing, new)
 
         assert result.new_token_ids == [100, 101, 102]
+        assert result.logprobs == ["lp100", "lp101", "lp102"]
         assert result.new_text == "Hello world"
         assert result.output_token_ids == [100, 101, 102]  # Uses latest
         assert result.completion_tokens == 3  # Uses latest
@@ -410,6 +422,21 @@ class TestRequestOutputCollectorMergeOutputs:
         result = collector._merge_outputs(existing, new)
 
         assert result.tool_calls == [{"name": "test_tool", "arguments": "{}"}]
+
+    def test_merge_keeps_every_field(self):
+        values = {bool: True, int: 7, str: "x"}
+        new = RequestOutput(request_id="test-001")
+        for f in fields(RequestOutput):
+            if f.name != "request_id":
+                setattr(new, f.name, values.get(type(getattr(new, f.name)), [object()]))
+        collector = RequestOutputCollector(aggregate=True)
+
+        collector.put(RequestOutput(request_id="test-001"))
+        collector.put(new)
+        result = collector.get_nowait()
+
+        for f in fields(RequestOutput):
+            assert getattr(result, f.name) == getattr(new, f.name), f.name
 
     def test_merge_preserves_generated_time_range(self):
         """Aggregated chunks keep the producer-side token time range."""
@@ -477,7 +504,7 @@ class TestRequestOutputCollectorHasWaitingConsumers:
                 return await collector.get()
 
             task = asyncio.create_task(wait_for_output())
-            await asyncio.sleep(0.01)  # Let task start waiting
+            await _wait_for_waiting_consumers(1)
 
             assert RequestOutputCollector.has_waiting_consumers() is True
 

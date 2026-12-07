@@ -45,11 +45,26 @@ class TestTrimQuestionResults:
 
     def test_external_only_fields_dropped(self):
         trimmed, _ = trim_question_results(
-            [_question(status="correct", finish_reason="stop", prompt_tokens=10)]
+            [_question(status="correct", prompt_tokens=10, error_message="x")]
         )
         assert "status" not in trimmed[0]
-        assert "finish_reason" not in trimmed[0]
         assert "prompt_tokens" not in trimmed[0]
+        assert "error_message" not in trimmed[0]
+
+    def test_stop_reason_and_completion_tokens_kept(self):
+        # Together they identify a budget-limited answer in the raw (#3772).
+        trimmed, _ = trim_question_results(
+            [_question(finish_reason="length", completion_tokens=8192)]
+        )
+        assert trimmed[0]["finish_reason"] == "length"
+        assert trimmed[0]["completion_tokens"] == 8192
+
+    def test_missing_stop_reason_adds_nothing(self):
+        trimmed, _ = trim_question_results(
+            [_question(finish_reason=None, completion_tokens=0)]
+        )
+        assert "finish_reason" not in trimmed[0]
+        assert "completion_tokens" not in trimmed[0]
 
     def test_per_question_raw_cap(self):
         trimmed, truncated = trim_question_results([_question(raw="x" * 5000)])
@@ -193,6 +208,7 @@ def _result_data(**overrides) -> dict:
         "total": 120,
         "time_s": 12.3,
         "thinking_used": False,
+        "max_tokens": 128,
         "dataset_total": 14042,
         "sampling_profile": "deterministic",
         "category_scores": {"anatomy": 0.75},
@@ -238,6 +254,7 @@ class TestUploadIntelligenceResult:
         assert payload["correct_count"] == 90
         assert payload["total_questions"] == 120
         assert payload["dataset_total"] == 14042
+        assert payload["question_max_tokens"] == 128
         assert payload["model_repo"] == "mlx-community/Qwen3-4bit"
         assert payload["category_counts"] == {"anatomy": [4, 4]}
         assert payload["owner_hash"] == "h" * 64 + "a"
@@ -329,6 +346,18 @@ class TestUploadIntelligenceResult:
             )
 
         assert outcome == {"skipped": "min_questions"}
+        mock_to_thread.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_lora_adapter_runs_are_not_uploaded(self):
+        mock_to_thread = AsyncMock()
+
+        with patch("asyncio.to_thread", mock_to_thread):
+            outcome = await upload_intelligence_result(
+                MagicMock(), {**_ctx(), "lora_adapter": "/a"}, _result_data()
+            )
+
+        assert outcome == {"skipped": "lora_adapter"}
         mock_to_thread.assert_not_awaited()
 
     def test_category_counts_derivation(self):

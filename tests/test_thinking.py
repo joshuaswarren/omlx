@@ -1,8 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
 """Tests for thinking/reasoning content parser."""
 
-from omlx.api.thinking import ThinkingParser, extract_thinking
+from types import SimpleNamespace
 
+import pytest
+
+from omlx.api.thinking import ThinkingParser, extract_thinking, leading_thinking_only
+from omlx.api.tool_calling import ToolCallStreamFilter
 
 class TestExtractThinking:
     """Tests for non-streaming extract_thinking()."""
@@ -427,3 +431,185 @@ class TestCleanOutputTextBackwardCompat:
         from omlx.api.utils import clean_output_text
         result = clean_output_text("<|im_end|>Hello<|endoftext|>")
         assert result == "Hello"
+
+
+@pytest.mark.parametrize(
+    "text, expected",
+    [
+        ("<think>unfinished", ("unfinished", "")),
+        ("<think>unfinished</thi", ("unfinished</thi", "")),
+        ("<think>done</think>answer", ("done", "answer")),
+        ("<think>first</think>answer<think>second", ("first\nsecond", "answer")),
+        ("plain answer", ("", "plain answer")),
+    ],
+)
+def test_extract_truncated_thinking_preserves_channels(text, expected):
+    assert extract_thinking(text, truncated=True) == expected
+
+
+@pytest.mark.parametrize("prompt_opened", [False, True])
+def test_truncated_stream_flushes_partial_tag_only_as_thinking(prompt_opened):
+    parser = ThinkingParser(start_in_thinking=prompt_opened)
+    prefix = "" if prompt_opened else "<think>"
+    assert parser.feed(prefix + "unfinished</thi") == ("unfinished", "")
+    assert parser.finish(truncated=True) == ("</thi", "")
+    assert parser.finish(truncated=True) == ("", "")
+
+
+@pytest.mark.parametrize(
+    "text, prompt_opened, expected",
+    [
+        # Thinking off: think tags inside the answer (code that handles them).
+        (
+            "```python\n# Strip ``<think>...</think>`` spans.\n```\nand <think> again",
+            False,
+            (
+                "",
+                "```python\n# Strip ``<think>...</think>`` spans.\n```\nand <think> again",
+            ),
+        ),
+        # The leading block is thinking; later tags are answer text.
+        (
+            "<think>\nplan\n</think>\n\nUse <think>x</think> here",
+            False,
+            ("plan", "Use <think>x</think> here"),
+        ),
+        # Thinking skipped: the answer follows a bare close tag.
+        (
+            "</think>\n\nUse <think>x</think> here",
+            False,
+            ("", "Use <think>x</think> here"),
+        ),
+        # The prompt opened the block, with and without the scheduler prefix.
+        ("reason</think>answer <think>", True, ("reason", "answer <think>")),
+        ("<think>\nreason</think>answer", True, ("reason", "answer")),
+    ],
+)
+def test_leading_only_thinking_keeps_later_tags_in_the_answer(
+    text, prompt_opened, expected
+):
+    assert (
+        extract_thinking(text, start_in_thinking=prompt_opened, leading_only=True)
+        == expected
+    )
+    parser = ThinkingParser(start_in_thinking=prompt_opened, leading_only=True)
+    thinking = content = ""
+    for start in range(0, len(text), 3):
+        t, c = parser.feed(text[start : start + 3])
+        thinking += t
+        content += c
+    t, c = parser.finish()
+    assert ((thinking + t).strip(), (content + c).strip()) == expected
+
+
+@pytest.mark.parametrize(
+    "text, truncated, expected",
+    [
+        # Prompt-opened block cut off by max_tokens stays reasoning.
+        ("unfinished", True, ("unfinished", "")),
+        ("first</think>answer<think>second", True, ("first\nsecond", "answer")),
+        ("done</think>answer", False, ("done", "answer")),
+        (
+            "first</think>answer<think>second</think>more",
+            False,
+            ("first\nsecond", "answermore"),
+        ),
+        # An unclosed block that ended normally is still recovered as the
+        # answer, as ThinkingParser.finish() does for streams.
+        ("never closed", False, ("", "never closed")),
+        # An opener already present is kept, not doubled.
+        ("<think>echoed</think>answer", False, ("echoed", "answer")),
+        ("\n<think>echoed</think>answer", False, ("echoed", "answer")),
+        ("<mm:think>echoed</mm:think>answer", False, ("echoed", "answer")),
+    ],
+)
+def test_extract_prompt_opened_thinking(text, truncated, expected):
+    assert (
+        extract_thinking(text, truncated=truncated, start_in_thinking=True) == expected
+    )
+
+
+@pytest.mark.parametrize(
+    "text, truncated",
+    [("unfinished", True), ("done</think>answer", False)],
+)
+def test_prompt_opened_complete_text_matches_stream(text, truncated):
+    parser = ThinkingParser(start_in_thinking=True)
+    parts = [parser.feed(text), parser.finish(truncated=truncated)]
+    streamed = ("".join(p[0] for p in parts), "".join(p[1] for p in parts))
+    assert (
+        extract_thinking(text, truncated=truncated, start_in_thinking=True) == streamed
+    )
+
+
+def _stream_thinking_through_filter(chunks, tools=None):
+    """Drive parser.feed and the thinking-channel filter like server.py."""
+    parser = ThinkingParser(start_in_thinking=True)
+    thinking_filter = ToolCallStreamFilter(
+        SimpleNamespace(
+            tool_call_start="<tool_call>", tool_call_end="</tool_call>"
+        ),
+        tools=tools,
+    )
+    for chunk in chunks:
+        thinking_delta, _ = parser.feed(chunk)
+        thinking_filter.feed(thinking_delta)
+    return parser, thinking_filter
+
+
+def test_tool_call_in_unclosed_thinking_is_not_reemitted_as_content():
+    parser, thinking_filter = _stream_thinking_through_filter(
+        (
+            "The user wants the job off. <tool_call>",
+            "<function=cron>\n<parameter=action>disable</parameter></function>",
+        )
+    )
+    _, content_delta = parser.finish(
+        has_tool_calls=thinking_filter.call_markup_seen
+    )
+    assert content_delta == ""
+
+
+def test_quoted_tool_call_marker_in_thinking_still_recovers_content():
+    parser, thinking_filter = _stream_thinking_through_filter(
+        ("The tag <tool_call> is how calls look.",)
+    )
+    _, content_delta = parser.finish(
+        has_tool_calls=thinking_filter.call_markup_seen
+    )
+    assert content_delta == "The tag <tool_call> is how calls look."
+
+
+def test_qwen4_keeps_quoted_think_tags_in_the_answer():
+    qwen4 = SimpleNamespace(
+        think_start="<think>", name_or_path="mlx-community/Qwen4-35B-A3B-oQ6e-mtp"
+    )
+    other = SimpleNamespace(
+        think_start="<think>", name_or_path="mlx-community/DeepSeek-V4.1-Flash"
+    )
+    assert leading_thinking_only(qwen4)
+    assert not leading_thinking_only(other)
+
+    answer = "BEFORE\npattern = re.compile(r'<think>.*?</think>', re.S)\nAFTER"
+    text = "<think>\nplan\n</think>\n\n" + answer
+    assert extract_thinking(text, leading_only=leading_thinking_only(qwen4)) == (
+        "plan",
+        answer,
+    )
+
+
+def test_qwen3_keeps_quoted_think_tags_in_the_answer():
+    qwen = SimpleNamespace(
+        think_start="<think>", name_or_path="Jundot/Qwen3.8-Flash-Next-oQ4e-mtp"
+    )
+    other = SimpleNamespace(
+        think_start="<think>", name_or_path="mlx-community/DeepSeek-V4.1-Flash"
+    )
+    assert leading_thinking_only(qwen)
+    assert not leading_thinking_only(other)
+    answer = "BEFORE\npattern = re.compile(r'<think>.*?</think>', re.S)\nAFTER"
+    text = "<think>\nplan\n</think>\n\n" + answer
+    assert extract_thinking(text, leading_only=leading_thinking_only(qwen)) == (
+        "plan",
+        answer,
+    )

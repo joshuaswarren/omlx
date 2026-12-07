@@ -8,9 +8,9 @@ These models define the request and response schemas for:
 - Tool calling in Anthropic format
 """
 
-from typing import Any, Literal
+from typing import Annotated, Any, Literal, get_args
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Discriminator, Field, Tag, model_validator
 
 from omlx.api.shared_models import IDPrefix, generate_id
 
@@ -84,8 +84,15 @@ class ContentBlockInputAudio(BaseModel):
     input_audio: dict[str, Any]  # {"data": "<base64>", "format": "wav"}
 
 
-# Union type for all content blocks
-ContentBlock = (
+class ContentBlockUnknown(BaseModel):
+    """Content block type this server does not model. Converters skip it."""
+
+    type: str
+    model_config = ConfigDict(extra="allow")
+
+
+# A block without `type` keeps the smart-union inference over the typed models.
+_UntypedContentBlock = (
     ContentBlockText
     | ContentBlockImage
     | ContentBlockToolUse
@@ -94,6 +101,36 @@ ContentBlock = (
     | ContentBlockDocument
     | ContentBlockInputAudio
 )
+_KNOWN_CONTENT_BLOCK_TYPES = frozenset(
+    cls.model_fields["type"].default for cls in get_args(_UntypedContentBlock)
+)
+
+
+def _content_block_tag(value: Any) -> str:
+    if isinstance(value, dict):
+        block_type = value.get("type")
+    else:
+        block_type = getattr(value, "type", None)
+    if not isinstance(block_type, str) or not block_type:
+        return "untyped"
+    if block_type in _KNOWN_CONTENT_BLOCK_TYPES:
+        return block_type
+    return "unknown"
+
+
+# Known types validate strictly. Unknown types are accepted and then ignored.
+ContentBlock = Annotated[
+    Annotated[_UntypedContentBlock, Tag("untyped")]
+    | Annotated[ContentBlockText, Tag("text")]
+    | Annotated[ContentBlockImage, Tag("image")]
+    | Annotated[ContentBlockToolUse, Tag("tool_use")]
+    | Annotated[ContentBlockToolResult, Tag("tool_result")]
+    | Annotated[ContentBlockThinking, Tag("thinking")]
+    | Annotated[ContentBlockDocument, Tag("document")]
+    | Annotated[ContentBlockInputAudio, Tag("input_audio")]
+    | Annotated[ContentBlockUnknown, Tag("unknown")],
+    Discriminator(_content_block_tag),
+]
 
 
 # =============================================================================
@@ -161,7 +198,7 @@ class AnthropicTool(BaseModel):
 class ToolChoice(BaseModel):
     """Tool choice specification."""
 
-    type: Literal["auto", "any", "tool"]
+    type: Literal["auto", "any", "tool", "none"]
     name: str | None = None  # Required when type="tool"
 
 
@@ -177,6 +214,12 @@ class ThinkingConfig(BaseModel):
     budget_tokens: int | None = None
 
 
+class OutputConfig(BaseModel):
+    """Output options sent in the Anthropic ``output_config`` field."""
+
+    effort: str | int | float | None = None
+
+
 # =============================================================================
 # Request
 # =============================================================================
@@ -186,7 +229,7 @@ class MessagesRequest(BaseModel):
     """Request for Anthropic Messages API."""
 
     model: str
-    max_tokens: int
+    max_tokens: int = Field(gt=0)
     messages: list[AnthropicMessage]
     system: str | list[SystemContent] | None = None
     stop_sequences: list[str] | None = None
@@ -198,6 +241,7 @@ class MessagesRequest(BaseModel):
     tools: list[AnthropicTool] | None = None
     tool_choice: ToolChoice | dict[str, Any] | None = None
     thinking: ThinkingConfig | None = None
+    output_config: OutputConfig | None = None
     # Chat template kwargs (e.g. enable_thinking, reasoning_effort)
     chat_template_kwargs: dict[str, Any] | None = None
 
@@ -216,6 +260,7 @@ class TokenCountRequest(BaseModel):
     tools: list[AnthropicTool] | None = None
     tool_choice: ToolChoice | dict[str, Any] | None = None
     thinking: ThinkingConfig | None = None
+    output_config: OutputConfig | None = None
 
 
 class TokenCountResponse(BaseModel):

@@ -13,13 +13,18 @@ import gc
 import logging
 import re
 from collections.abc import AsyncIterator
-from typing import Any, Dict, Optional
+from typing import Any, Dict, Optional, get_args, get_type_hints
 
 import mlx.core as mx
 import numpy as np
 
 from ..engine_core import get_mlx_executor
-from ..patches.mlx_audio_sampling import ensure_uncompiled_tts_samplers
+from ..patches.mlx_audio_compat import ensure_ming_post_load_skips_campplus_conversion
+from ..patches.mlx_audio_ming3 import (
+    apply_ming3_patches,
+    prepare_ming3_state,
+    release_ming3_state,
+)
 from .audio_utils import DEFAULT_SAMPLE_RATE as _DEFAULT_SAMPLE_RATE
 from .audio_utils import audio_to_wav_bytes as _audio_to_wav_bytes
 from .base import BaseNonStreamingEngine
@@ -31,6 +36,78 @@ logger = logging.getLogger(__name__)
 # (a/b = US/GB English, e = es, f = fr, h = hi, i = it, j = ja, p = pt-br,
 # z = zh; see mlx_audio.tts.models.kokoro.pipeline.LANG_CODES).
 _KOKORO_VOICE_RE = re.compile(r"^([abefhijpz])[fm]_")
+
+# Ming-3.0 built-in voices from upstream tts_tasks.py and cookbooks/instructions.md,
+# without the named cartoon-character voices.
+MING3_VOICES = (
+    "US_Emma",
+    "UK_George",
+    "UK_Charlotte",
+    "灵小安",
+    "灵语汐",
+    "灵小萌",
+    "灵小柔",
+    "灵小雅",
+    "花小呗",
+    "灵韵",
+    "妩媚妲己",
+    "灵婉",
+    "灵小月",
+    "灵朵儿",
+    "灵小锋",
+    "灵小川",
+    "灵小甄",
+    "灵小知",
+    "灵小惠",
+    "灵小晴",
+    "灵小琪",
+    "灵梦",
+    "灵恬",
+    "灵小汐",
+    "灵小棠",
+    "灵小梨",
+    "灵小芸",
+    "灵空",
+    "灵宇",
+    "灵朗",
+    "灵楷",
+    "灵旭",
+    "灵江",
+    "悲伤女声",
+    "皮六",
+    "悟空",
+)
+
+
+# mlx-audio's bailingmm Model._is_moe_llm_config keys.
+_BAILING_MOE_KEYS = (
+    "moe_intermediate_size",
+    "num_experts",
+    "num_shared_experts",
+    "norm_topk_prob",
+    "num_experts_per_tok",
+    "first_k_dense_replace",
+)
+
+
+def is_ming3_config(config: Dict[str, Any]) -> bool:
+    """Same test as mlx-audio's ``Model.ming3``, from config.json alone.
+
+    Ming-3.0 has a dense LLM backbone and one-latent DiT patches; Ming Omni
+    uses 4-latent patches.
+    """
+    if "BailingMMNativeForConditionalGeneration" not in (
+        config.get("architectures") or []
+    ):
+        return False
+    llm = config.get("llm_config") or config.get("text_config") or {}
+    moe = config.get("model_type") != "dense" and all(
+        llm.get(key) is not None for key in _BAILING_MOE_KEYS
+    )
+    ditar = config.get("ditar_config") or {}
+    patch_size = ditar.get("patch_size")
+    history = ditar.get("history_patch_size", patch_size)
+    return not moe and patch_size == 1 and history == 1
 
 
 def _infer_kokoro_lang_code(voice: Optional[str]) -> Optional[str]:
@@ -46,6 +123,34 @@ def _infer_kokoro_lang_code(voice: Optional[str]) -> Optional[str]:
         return None
     match = _KOKORO_VOICE_RE.match(voice.lower())
     return match.group(1) if match else None
+
+
+def _accepts_preset_voice(model: Any) -> bool:
+    """Return False for models with an empty preset speaker table.
+
+    Qwen3-TTS Base checkpoints have no preset speakers and reject any
+    ``voice``. OpenAI clients always send one, so it is not forwarded.
+    """
+    speakers = getattr(model, "supported_speakers", None)
+    return not (isinstance(speakers, list) and not speakers)
+
+
+def _resolve_ref_audio(model: Any, ref_audio: str) -> Any:
+    """Load ref_audio for models whose generate() accepts only an array.
+
+    Path-accepting models preprocess the file themselves (Confucius4 resamples
+    it to 16 kHz), so they keep the path.
+    """
+    try:
+        hint = get_type_hints(model.generate).get("ref_audio")
+    except Exception:
+        return ref_audio
+    members = get_args(hint) or (hint,)
+    if mx.array not in members or str in members:
+        return ref_audio
+    from mlx_audio.utils import load_audio
+
+    return load_audio(ref_audio, sample_rate=model.sample_rate)
 
 
 class TTSEngine(BaseNonStreamingEngine):
@@ -108,10 +213,6 @@ class TTSEngine(BaseNonStreamingEngine):
 
         logger.info(f"Starting TTS engine: {self._model_name}")
 
-        # Must run before mlx-audio imports so backend modules bind the
-        # compile-free samplers instead of mlx-lm's compiled ones (#2312).
-        ensure_uncompiled_tts_samplers()
-
         try:
             from mlx_audio.tts.utils import load_model as _load_model
         except ImportError as exc:
@@ -119,6 +220,9 @@ class TTSEngine(BaseNonStreamingEngine):
                 "mlx-audio is required for TTS inference. "
                 'Install it with: pip install "omlx[audio]"'
             ) from exc
+
+        ensure_ming_post_load_skips_campplus_conversion()
+        apply_ming3_patches()
 
         model_name = self._model_name
 
@@ -142,7 +246,9 @@ class TTSEngine(BaseNonStreamingEngine):
                 return _load_model(model_name, strict=False)
 
         loop = asyncio.get_running_loop()
-        self._model = await loop.run_in_executor(get_mlx_executor(), _load_sync)
+        model = await loop.run_in_executor(get_mlx_executor(), _load_sync)
+        await loop.run_in_executor(get_mlx_executor(), prepare_ming3_state, model)
+        self._model = model
         logger.info(f"TTS engine started: {self._model_name}")
 
     async def stop(self) -> None:
@@ -151,10 +257,14 @@ class TTSEngine(BaseNonStreamingEngine):
             return
 
         logger.info(f"Stopping TTS engine: {self._model_name}")
+        model = self._model
         self._model = None
 
-        gc.collect()
         loop = asyncio.get_running_loop()
+        # MLX compile caches are per thread; free them on the thread that ran them.
+        await loop.run_in_executor(get_mlx_executor(), release_ming3_state, model)
+        del model
+        gc.collect()
         await loop.run_in_executor(
             get_mlx_executor(), lambda: (mx.synchronize(), mx.clear_cache())
         )
@@ -229,7 +339,8 @@ class TTSEngine(BaseNonStreamingEngine):
                 # a speaker name. Models with only 'instruct' (non-Qwen TTS)
                 # get it as a voice description fallback.
                 if "voice" in gen_params:
-                    gen_kwargs["voice"] = voice
+                    if _accepts_preset_voice(model):
+                        gen_kwargs["voice"] = voice
                 elif "instruct" in gen_params:
                     gen_kwargs["instruct"] = voice
             if instructions is not None and "instruct" in gen_params:
@@ -244,7 +355,7 @@ class TTSEngine(BaseNonStreamingEngine):
             if speed != 1.0:
                 gen_kwargs["speed"] = speed
             if ref_audio is not None and "ref_audio" in gen_params:
-                gen_kwargs["ref_audio"] = ref_audio
+                gen_kwargs["ref_audio"] = _resolve_ref_audio(model, ref_audio)
                 gen_kwargs["ref_text"] = ref_text
             # Generation params (only add non-None values)
             if temperature is not None:
@@ -354,7 +465,8 @@ class TTSEngine(BaseNonStreamingEngine):
                 gen_kwargs["streaming_interval"] = streaming_interval
             if voice is not None:
                 if "voice" in gen_params:
-                    gen_kwargs["voice"] = voice
+                    if _accepts_preset_voice(model):
+                        gen_kwargs["voice"] = voice
                 elif "instruct" in gen_params:
                     gen_kwargs["instruct"] = voice
             if instructions is not None and "instruct" in gen_params:
@@ -369,7 +481,7 @@ class TTSEngine(BaseNonStreamingEngine):
             if speed != 1.0:
                 gen_kwargs["speed"] = speed
             if ref_audio is not None and "ref_audio" in gen_params:
-                gen_kwargs["ref_audio"] = ref_audio
+                gen_kwargs["ref_audio"] = _resolve_ref_audio(model, ref_audio)
                 gen_kwargs["ref_text"] = ref_text
             if temperature is not None:
                 gen_kwargs["temperature"] = temperature

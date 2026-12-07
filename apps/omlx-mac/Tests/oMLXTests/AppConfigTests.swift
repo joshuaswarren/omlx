@@ -26,6 +26,28 @@ final class AppConfigTests: XCTestCase {
         }
     }
 
+    func testEndpointSaveCreatesMissingSettings() throws {
+        try AppConfig.saveServerEndpoint(basePath: tempBase, port: 9000)
+        XCTAssertEqual(try AppConfig.readSettingsForTests(basePath: tempBase).port, 9000)
+    }
+
+    func testEndpointSavePreservesOtherFieldsAndRejectsCorruptStorage() throws {
+        let url = AppConfig.settingsURL(basePath: tempBase)
+        let original = Data(#"{"server":{"port":8000,"host":"127.0.0.1","auto_start_on_launch":false},"auth":{"api_key":"keep"},"model":{"model_dirs":["/keep"]},"unknown":{"x":1}}"#.utf8)
+        try original.write(to: url)
+        try AppConfig.saveServerEndpoint(basePath: tempBase, port: 9000)
+        var expected = try JSONSerialization.jsonObject(with: original) as! [String: Any]
+        var server = expected["server"] as! [String: Any]
+        server["port"] = 9000
+        expected["server"] = server
+        let actual = try JSONSerialization.jsonObject(with: Data(contentsOf: url)) as! NSDictionary
+        XCTAssertEqual(actual, expected as NSDictionary)
+        let corrupt = Data("{broken".utf8)
+        try corrupt.write(to: url)
+        XCTAssertThrowsError(try AppConfig.saveServerEndpoint(basePath: tempBase, port: 9001))
+        XCTAssertEqual(try Data(contentsOf: url), corrupt)
+    }
+
     // MARK: defaultModelDir
 
     func testDefaultModelDirIsBasePathSlashModels() {
@@ -179,6 +201,14 @@ final class AppConfigTests: XCTestCase {
     func testHTTPURLBuildsIPv6URL() throws {
         let url = try XCTUnwrap(AppConfig.httpURL(host: "::1", port: 9000, path: "/health"))
         XCTAssertEqual(url.absoluteString, "http://[::1]:9000/health")
+    }
+
+    func testWebSocketURLKeepsHostAndQuery() throws {
+        let url = try XCTUnwrap(AppConfig.webSocketURL(
+            host: "::1", port: 9000, path: "/v1/realtime",
+            query: [URLQueryItem(name: "model", value: "Qwen3 Omni")]
+        ))
+        XCTAssertEqual(url.absoluteString, "ws://[::1]:9000/v1/realtime?model=Qwen3%20Omni")
     }
 
     func testLoadAcceptsBindAddressFallback() throws {

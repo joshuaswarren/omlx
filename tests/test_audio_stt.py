@@ -4,18 +4,27 @@
 Verifies the STT endpoint accepts multipart audio uploads and returns a
 transcription response matching the OpenAI audio API spec.
 
-All unit tests run with mocked STTEngine and EnginePool — mlx-audio is not
-required. Integration tests (marked @pytest.mark.slow) need a real model.
+Endpoint tests run with mocked STTEngine and EnginePool. Qwen3-ASR loading
+tests build a tiny local checkpoint. Integration tests (marked
+@pytest.mark.slow) need a real model.
 """
 
+import dataclasses
 import io
 import json
 import wave
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
+import mlx.core as mx
+import mlx.nn as nn
 import pytest
 from fastapi.testclient import TestClient
+from mlx.utils import tree_flatten
+from mlx_audio.stt.models.qwen3_asr.config import ModelConfig
+from mlx_audio.stt.models.qwen3_asr.qwen3_asr import Qwen3ASRModel
+
+from omlx.engine.stt import STTEngine
 
 # ---------------------------------------------------------------------------
 # WAV fixture helpers
@@ -58,6 +67,8 @@ def _make_mock_stt_engine(transcript: str = "hello world") -> MagicMock:
 def _make_mock_pool(stt_engine=None, model_id: str = "whisper-tiny") -> MagicMock:
     """Build a mock EnginePool that returns the given STT engine."""
     pool = MagicMock()
+    # A mock cache dir makes lifespan create MagicMock/ dirs in CWD.
+    pool._scheduler_config.paged_ssd_cache_dir = None
     pool.get_engine = AsyncMock(return_value=stt_engine or _make_mock_stt_engine())
     pool.get_entry = MagicMock(return_value=MagicMock(
         model_type="audio_stt",
@@ -233,6 +244,74 @@ class TestSTTEngineLanguageForwarding:
 
         assert "language" not in generate_kwargs
 
+    @pytest.mark.asyncio
+    async def test_transcribe_reports_audio_length(self, tmp_path):
+        """``duration`` is the audio length, not the backend's processing time."""
+
+        class FakeModel:
+            def generate(self, audio_path, **kwargs):
+                return SimpleNamespace(text="hi", segments=[], total_time=9.0)
+
+        audio_path = tmp_path / "sample.wav"
+        audio_path.write_bytes(_make_wav_bytes(duration_secs=1.5))
+        engine = STTEngine("whisper")
+        engine._model = FakeModel()
+
+        result = await engine.transcribe(str(audio_path))
+
+        assert result["duration"] == pytest.approx(1.5)
+
+    @pytest.mark.asyncio
+    async def test_transcribe_reads_parakeet_sentences_as_segments(self, tmp_path):
+        """Parakeet's AlignedResult exposes ``sentences``, not ``segments``."""
+        @dataclasses.dataclass
+        class FakeToken:
+            text: str
+            start: float
+            end: float
+
+        @dataclasses.dataclass
+        class FakeSentence:
+            text: str
+            tokens: list
+            start: float
+            end: float
+
+        class FakeModel:
+            def generate(self, audio_path, **kwargs):
+                return SimpleNamespace(
+                    text="hello world",
+                    language="en",
+                    sentences=[
+                        FakeSentence(
+                            text="hello world",
+                            tokens=[
+                                FakeToken("hello", 0.0, 0.4),
+                                FakeToken(" world", 0.4, 0.9),
+                            ],
+                            start=0.0,
+                            end=0.9,
+                        )
+                    ],
+                )
+
+        audio_path = tmp_path / "sample.wav"
+        audio_path.write_bytes(_make_wav_bytes(duration_secs=1.0))
+        engine = STTEngine("parakeet")
+        engine._model = FakeModel()
+
+        result = await engine.transcribe(str(audio_path))
+
+        assert result["text"] == "hello world"
+        (segment,) = result["segments"]
+        assert segment["text"] == "hello world"
+        assert segment["start"] == 0.0
+        assert segment["end"] == 0.9
+        assert segment["tokens"] == [
+            {"text": "hello", "start": 0.0, "end": 0.4},
+            {"text": " world", "start": 0.4, "end": 0.9},
+        ]
+
 
 @pytest.fixture
 def server_audio_client():
@@ -248,6 +327,7 @@ def server_audio_client():
         mock_state.global_settings = None
         mock_state.distributed_inference_enabled = False
         mock_state.process_memory_enforcer = None
+        mock_state.gpu_power_limiter = None
         mock_state.hf_downloader = None
         mock_state.ms_downloader = None
         mock_state.mcp_manager = None
@@ -793,18 +873,6 @@ class TestSTTEndpointPrompt:
 class TestSTTEndpointResponseFormat:
     """OpenAI audio transcription API response schema compliance."""
 
-    def test_response_object_field(self, server_audio_client):
-        """Response optionally includes object field."""
-        client, _ = server_audio_client
-        response = client.post(
-            "/v1/audio/transcriptions",
-            files={"file": ("audio.wav", TINY_WAV, "audio/wav")},
-            data={"model": "whisper-tiny"},
-        )
-        body = response.json()
-        # OpenAI spec: response has at minimum a 'text' field
-        assert "text" in body
-
     def test_content_type_is_json(self, server_audio_client):
         """Default response is JSON (not audio)."""
         client, _ = server_audio_client
@@ -814,6 +882,141 @@ class TestSTTEndpointResponseFormat:
             data={"model": "whisper-tiny"},
         )
         assert "application/json" in response.headers.get("content-type", "")
+
+
+# ---------------------------------------------------------------------------
+# Diarized transcription
+# ---------------------------------------------------------------------------
+
+
+class TestSTTDiarization:
+    """``diarized_json`` speaker turns from the engine and the route."""
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("module", "text", "segments", "expected_text", "expected_segments"),
+        [
+            (
+                "mlx_audio.stt.models.nemotron_transcribe.nemotron_transcribe",
+                "<spk:0> Bonjour à tous. <spk:1> 你好。 <spk:0> Merci. <spk:1> Ça va.",
+                # Time-sorted words; "Ça" is aligned before speaker 0's "Merci.".
+                [
+                    {"speaker": 0, "start": 0.0, "end": 0.2, "text": "Bonjour"},
+                    {"speaker": 0, "start": 0.2, "end": 0.3, "text": "à"},
+                    {"speaker": 0, "start": 0.3, "end": 0.5, "text": "tous."},
+                    {"speaker": 1, "start": 0.6, "end": 0.7, "text": "你"},
+                    {"speaker": 1, "start": 0.7, "end": 0.8, "text": "好"},
+                    {"speaker": 1, "start": 0.82, "end": 0.85, "text": "Ça"},
+                    {"speaker": 0, "start": 0.86, "end": 0.9, "text": "Merci."},
+                    {"speaker": 1, "start": 0.92, "end": 0.99, "text": "va."},
+                ],
+                "Bonjour à tous. 你好。 Merci. Ça va.",
+                [
+                    {"speaker": 0, "start": 0.0, "end": 0.5, "text": "Bonjour à tous."},
+                    {"speaker": 1, "start": 0.6, "end": 0.8, "text": "你好。"},
+                    {"speaker": 0, "start": 0.86, "end": 0.9, "text": "Merci."},
+                    {"speaker": 1, "start": 0.82, "end": 0.99, "text": "Ça va."},
+                ],
+            ),
+            (
+                "mlx_audio.stt.models.vibevoice_asr.vibevoice_asr",
+                '[{"Start": 0, "End": 0.4, "Speaker": 0, "Content": "Hi."}, ...]',
+                [
+                    {"start": 0, "end": 0.4, "speaker_id": 0, "text": "Hi."},
+                    {"start": 0.4, "end": 1.0, "text": "[Silence]"},
+                ],
+                "Hi.",
+                [{"speaker": 0, "start": 0, "end": 0.4, "text": "Hi."}],
+            ),
+        ],
+    )
+    async def test_engine_returns_speaker_turns(
+        self, tmp_path, module, text, segments, expected_text, expected_segments
+    ):
+        generate_call = {}
+
+        class FakeModel:
+            __module__ = module
+            sample_rate = 16000
+            ctc_timestamp = object()
+            _alignment_tokenizer = object()
+
+            def generate(self, audio, **kwargs):
+                generate_call.update(kwargs=kwargs)
+                return SimpleNamespace(text=text, segments=segments, total_time=9.0)
+
+        audio_path = tmp_path / "sample.wav"
+        audio_path.write_bytes(_make_wav_bytes(duration_secs=1.0))
+        engine = STTEngine("diarizer")
+        engine._model = FakeModel()
+
+        assert engine.supports_diarization()
+        result = await engine.transcribe(str(audio_path), diarize=True)
+
+        assert ("task" in generate_call["kwargs"]) == ("nemotron" in module)
+        assert result["text"] == expected_text
+        assert result["segments"] == expected_segments
+        assert result["duration"] == 1.0
+
+        engine._model._alignment_tokenizer = None
+        assert engine.supports_diarization() == ("vibevoice" in module)
+
+    def _post(self, client, **data):
+        return client.post(
+            "/v1/audio/transcriptions",
+            files={"file": ("audio.wav", TINY_WAV, "audio/wav")},
+            data={"model": "m", "response_format": "diarized_json", **data},
+        )
+
+    def test_route_clamps_end_past_duration(self, audio_client):
+        client, pool = audio_client
+        engine = pool.get_engine.return_value
+        engine.supports_diarization.return_value = True
+        engine.transcribe.return_value = {
+            "text": "Bonjour. Salut.",
+            "duration": 1.237,
+            "segments": [
+                {"speaker": 0, "start": 0.0, "end": 0.6, "text": "Bonjour."},
+                {"speaker": 1, "start": 0.6, "end": 1.24, "text": "Salut."},
+            ],
+        }
+
+        response = self._post(client)
+
+        assert response.status_code == 200
+        body = response.json()
+        assert [s["speaker"] for s in body["segments"]] == ["0", "1"]
+        assert body["segments"][1]["end"] == 1.237
+        assert body["usage"] == {"type": "duration", "seconds": 2}
+        assert engine.transcribe.call_args.kwargs["diarize"] is True
+
+    @pytest.mark.parametrize(
+        ("data", "supported"),
+        [({"stream": "true"}, True), ({"chunking_strategy": "vad"}, True), ({}, False)],
+    )
+    def test_route_rejects_unsupported_requests(self, audio_client, data, supported):
+        client, pool = audio_client
+        engine = pool.get_engine.return_value
+        engine.supports_diarization.return_value = supported
+
+        assert self._post(client, **data).status_code == 400
+        engine.transcribe.assert_not_awaited()
+
+    @pytest.mark.parametrize(
+        "segments",
+        [[{"speaker": 0, "start": 0.5, "end": 0.1, "text": "Hi."}], []],
+    )
+    def test_route_rejects_incomplete_diarization(self, audio_client, segments):
+        client, pool = audio_client
+        engine = pool.get_engine.return_value
+        engine.supports_diarization.return_value = True
+        engine.transcribe.return_value = {
+            "text": "Hi.",
+            "duration": 1.0,
+            "segments": segments,
+        }
+
+        assert self._post(client).status_code == 502
 
 
 # ---------------------------------------------------------------------------
@@ -1273,6 +1476,7 @@ class TestSTTModelAliasResolution:
             mock_state.global_settings = None
             mock_state.distributed_inference_enabled = False
             mock_state.process_memory_enforcer = None
+            mock_state.gpu_power_limiter = None
             mock_state.hf_downloader = None
             mock_state.ms_downloader = None
             mock_state.mcp_manager = None
@@ -1306,6 +1510,7 @@ class TestSTTModelAliasResolution:
             mock_state.global_settings = None
             mock_state.distributed_inference_enabled = False
             mock_state.process_memory_enforcer = None
+            mock_state.gpu_power_limiter = None
             mock_state.hf_downloader = None
             mock_state.ms_downloader = None
             mock_state.mcp_manager = None
@@ -1478,6 +1683,104 @@ class TestSTTProcessorErrors:
         engine = self._stt_engine("mlx-community/parakeet-tdt")
         asyncio.run(engine.start())
         asyncio.run(engine.stop())
+
+    def test_unrelated_load_error_is_reraised_without_self_cause(self, monkeypatch):
+        import asyncio
+        import sys
+        import types
+
+        def _failing_load(*args, **kwargs):
+            raise ImportError(
+                "VoxtralProcessor requires the PyTorch library but it was not "
+                "found in your environment."
+            )
+
+        fake_utils = types.ModuleType("mlx_audio.stt.utils")
+        fake_utils.load_model = _failing_load
+        fake_stt = sys.modules.setdefault("mlx_audio.stt", types.ModuleType("mlx_audio.stt"))
+        fake_audio = sys.modules.setdefault("mlx_audio", types.ModuleType("mlx_audio"))
+        monkeypatch.setitem(sys.modules, "mlx_audio", fake_audio)
+        monkeypatch.setitem(sys.modules, "mlx_audio.stt", fake_stt)
+        monkeypatch.setitem(sys.modules, "mlx_audio.stt.utils", fake_utils)
+
+        engine = self._stt_engine("mlx-community/Voxtral-Mini-3B-2507-bf16")
+        with pytest.raises(ImportError, match="PyTorch") as exc_info:
+            asyncio.run(engine.start())
+
+        assert exc_info.value.__cause__ is not exc_info.value
+
+
+class TestQwen3ASRAudioQuantization:
+    """Qwen3-ASR loads quantized and floating-point audio layers (#3573)."""
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("quantized_audio", [False, True])
+    async def test_stt_loads_audio_quantization(
+        self, tmp_path, monkeypatch, quantized_audio
+    ):
+        # Restore the class predicate after STTEngine patches it.
+        monkeypatch.setattr(
+            Qwen3ASRModel, "model_quant_predicate", Qwen3ASRModel.model_quant_predicate
+        )
+        # Skip tokenizer and feature extractor loading.
+        monkeypatch.setattr(
+            Qwen3ASRModel,
+            "post_load_hook",
+            classmethod(lambda cls, model, path: model),
+        )
+        config = {
+            "model_type": "qwen3_asr",
+            "audio_config": {
+                "num_mel_bins": 8,
+                "d_model": 32,
+                "encoder_layers": 1,
+                "encoder_attention_heads": 2,
+                "encoder_ffn_dim": 64,
+                "downsample_hidden_size": 32,
+                "output_dim": 32,
+                "max_source_positions": 16,
+            },
+            "text_config": {
+                "vocab_size": 64,
+                "hidden_size": 32,
+                "intermediate_size": 64,
+                "num_hidden_layers": 1,
+                "num_attention_heads": 2,
+                "num_key_value_heads": 2,
+                "head_dim": 16,
+            },
+        }
+        quantization = {"group_size": 32, "bits": 4}
+        if quantized_audio:
+            quantization["audio_tower.conv_out"] = {"group_size": 32, "bits": 8}
+        source = Qwen3ASRModel(ModelConfig.from_dict(config))
+        nn.quantize(
+            source,
+            group_size=32,
+            bits=4,
+            class_predicate=lambda p, m: quantization.get(p, p == "model.embed_tokens"),
+        )
+        config["quantization"] = quantization
+        (tmp_path / "config.json").write_text(json.dumps(config))
+        mx.save_safetensors(
+            str(tmp_path / "model.safetensors"), dict(tree_flatten(source.parameters()))
+        )
+        inputs = mx.ones((1, 2, 32))
+        expected = source.audio_tower.conv_out(inputs)
+        mx.eval(expected)
+
+        engine = STTEngine(str(tmp_path))
+        try:
+            await engine.start()
+            projection = engine._model.audio_tower.conv_out
+            assert isinstance(projection, nn.QuantizedLinear) == quantized_audio
+            if quantized_audio:
+                assert projection.bits == 8
+            assert engine._model.model.embed_tokens.bits == 4
+            assert isinstance(engine._model.audio_tower.proj1, nn.Linear)
+            assert mx.allclose(projection(inputs), expected).item()
+        finally:
+            await engine.stop()
 
 
 # ---------------------------------------------------------------------------

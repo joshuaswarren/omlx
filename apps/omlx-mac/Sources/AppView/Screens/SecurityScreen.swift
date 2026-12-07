@@ -6,6 +6,7 @@
 //                setup, and /admin/api/global-settings (`api_key` field)
 //                for updates to an already-configured key.
 //   • Authentication — `skip_api_key_verification` toggle (no-auth mode)
+//                and `allow_unauthenticated_inference` (keyless /v1 only)
 //   • Sub Keys — list + create + delete via /admin/api/sub-keys (POST/DELETE)
 //
 // The main key is rendered as a SecureField with an explicit show toggle
@@ -27,13 +28,7 @@ struct SecurityScreen: View {
             AuthenticationSection(vm: vm, client: services.client)
             SubKeysSection(vm: vm, client: services.client)
 
-            if let error = vm.lastError {
-                Text(error)
-                    .font(.omlxText(11))
-                    .foregroundStyle(.red)
-                    .padding(.horizontal, 18)
-                    .padding(.top, 8)
-            }
+            FooterBar(error: vm.lastError)
         }
         .task { await vm.load(client: services.client) }
     }
@@ -66,16 +61,15 @@ private struct APIKeyEditorRow: View {
     let client: OMLXClient
 
     @State private var draft: String = ""
+    @State private var revealedStored: String = ""
     @State private var showKey: Bool = false
     @State private var copied: Bool = false
     @State private var saving: Bool = false
 
-    @FocusState private var focused: Bool
-
     @Environment(\.omlxTheme) private var theme
+    @Environment(AppServices.self) private var services
 
-    private var loaded: String { vm.apiKey ?? "" }
-    private var isDirty: Bool { draft != loaded }
+    private var isDirty: Bool { !trimmed.isEmpty }
     private var trimmed: String { draft.trimmingCharacters(in: .whitespaces) }
     /// Server-side rule: ≥ 4 printable chars, no whitespace. We mirror the
     /// admin route's `validate_api_key` so the Save button can't enable for
@@ -85,6 +79,16 @@ private struct APIKeyEditorRow: View {
             && trimmed.count >= 4
             && !draft.contains(where: { $0.isWhitespace })
             && !saving
+    }
+
+    private var fieldText: Binding<String> {
+        Binding(
+            get: { draft.isEmpty && showKey ? revealedStored : draft },
+            set: { newValue in
+                draft = newValue
+                revealedStored = ""
+            }
+        )
     }
 
     private var sublabel: String {
@@ -103,7 +107,7 @@ private struct APIKeyEditorRow: View {
                           comment: "Row label for the API key editor"),
             sublabel: sublabel, isLast: true) {
             HStack(spacing: 6) {
-                TextInput("security.api_key.row_label", text: $draft, placeholder: "sk-omlx-…", isSecure: !showKey, mono: true, width: 260)
+                TextInput("security.api_key.row_label", text: fieldText, placeholder: "sk-omlx-…", isSecure: !showKey, mono: true, width: .controlMedium)
                     .onSubmit { Task { await save() } }
                 iconButton(systemName: showKey ? "eye.slash" : "eye",
                            help: showKey
@@ -113,13 +117,14 @@ private struct APIKeyEditorRow: View {
                                 : String(localized: "security.api_key.show",
                                           defaultValue: "Show key",
                                           comment: "Tooltip on the eye button when the API key is masked")) {
-                    showKey.toggle()
+                    Task { await toggleShowKey() }
                 }
                 iconButton(systemName: "arrow.triangle.2.circlepath",
                            help: String(localized: "security.api_key.generate",
                                         defaultValue: "Generate a random key",
                                         comment: "Tooltip on the API key regenerate button")) {
                     draft = APIKeyGenerator.random()
+                    revealedStored = ""
                     showKey = true
                 }
                 iconButton(systemName: copied ? "checkmark" : "document.on.document",
@@ -127,8 +132,8 @@ private struct APIKeyEditorRow: View {
                                         defaultValue: "Copy to clipboard",
                                         comment: "Tooltip on the API key copy button"),
                            tint: copied ? theme.successText : theme.textSecondary,
-                           disabled: draft.isEmpty) {
-                    copyToClipboard()
+                           disabled: draft.isEmpty && !vm.apiKeySet) {
+                    Task { await copyToClipboard() }
                 }
                 if isDirty {
                     Button(saving
@@ -144,9 +149,6 @@ private struct APIKeyEditorRow: View {
                     .disabled(!canSave)
                 }
             }
-        }
-        .task(id: loaded) {
-            if !focused { draft = loaded }
         }
     }
 
@@ -170,11 +172,36 @@ private struct APIKeyEditorRow: View {
         .help(help)
     }
 
-    private func copyToClipboard() {
-        guard !draft.isEmpty else { return }
+    private func toggleShowKey() async {
+        if showKey {
+            showKey = false
+            revealedStored = ""
+            return
+        }
+        if draft.isEmpty && vm.apiKeySet {
+            do {
+                revealedStored = try await client.revealApiKey()
+            } catch {
+                vm.lastError = error.omlxDescription
+                return
+            }
+        }
+        showKey = true
+    }
+
+    private func copyToClipboard() async {
+        var value = draft
+        if value.isEmpty {
+            do {
+                value = try await client.revealApiKey()
+            } catch {
+                vm.lastError = error.omlxDescription
+                return
+            }
+        }
         let pb = NSPasteboard.general
         pb.clearContents()
-        pb.setString(draft, forType: .string)
+        pb.setString(value, forType: .string)
         copied = true
         DispatchQueue.main.asyncAfter(deadline: .now() + 1.4) { copied = false }
     }
@@ -186,10 +213,13 @@ private struct APIKeyEditorRow: View {
         let next = trimmed
         let ok = await vm.applyApiKey(next, client: client)
         if ok {
-            // Drop focus so the next `.task(id:)` mirror picks up the fresh
-            // loaded value without fighting an in-progress edit.
-            focused = false
-            draft = next
+            // Server state changes reapply `services.config` to the client.
+            var updated = services.config
+            updated.apiKey = next
+            services.updateConfig(updated)
+            draft = ""
+            revealedStored = ""
+            showKey = false
         }
     }
 
@@ -201,6 +231,9 @@ private struct AuthenticationSection: View {
     @Bindable var vm: SecurityScreenVM
     let client: OMLXClient
 
+    @Environment(\.omlxTheme) private var theme
+    @State private var confirmKeylessInference = false
+
     var body: some View {
         SectionHeader(String(localized: "security.section.authentication",
                               defaultValue: "Authentication",
@@ -209,18 +242,57 @@ private struct AuthenticationSection: View {
         ListGroup {
             Row(
                 label: String(localized: "security.auth.disable_verify",
-                              defaultValue: "Disable API Key Verification",
+                              defaultValue: "Disable All Authentication",
                               comment: "Row label for the toggle that disables API key verification"),
                 sublabel: String(localized: "security.auth.disable_verify.sub",
                                  defaultValue: "Allow unauthenticated /v1 and admin requests. Use for development only.",
-                                 comment: "Sublabel for the disable API key verification toggle"),
-                isLast: true
+                                 comment: "Sublabel for the disable API key verification toggle")
             ) {
-                Toggle("", isOn: vm.bind($vm.skipApiKeyVerification, save: {
+                RowSwitch(isOn: vm.bind($vm.skipApiKeyVerification, save: {
                     Task { await vm.saveSkipApiKeyVerification(client: client) }
                 }))
-                .labelsHidden().toggleStyle(.switch)
+                .tint(theme.redDot)
             }
+            Row(
+                label: String(localized: "security.auth.keyless_inference",
+                              defaultValue: "Allow Inference Without API Key",
+                              comment: "Row label for the toggle that allows keyless inference"),
+                sublabel: String(localized: "security.auth.keyless_inference.sub",
+                                 defaultValue: "Keyless access to inference, MCP tools, and web search. Admin still requires authentication.",
+                                 comment: "Sublabel for the keyless inference toggle"),
+                isLast: true
+            ) {
+                // Turning this on goes through the warning alert first.
+                RowSwitch(isOn: Binding(
+                    get: { vm.allowUnauthenticatedInference },
+                    set: { enabled in
+                        if enabled {
+                            confirmKeylessInference = true
+                        } else {
+                            Task { await vm.setAllowUnauthenticatedInference(false, client: client) }
+                        }
+                    }
+                ))
+                .tint(theme.redDot)
+            }
+        }
+        .alert(
+            String(localized: "security.auth.keyless_inference.confirm_title",
+                   defaultValue: "Allow inference without an API key?",
+                   comment: "Title of the warning shown before enabling keyless inference"),
+            isPresented: $confirmKeylessInference
+        ) {
+            Button(String(localized: "common.cancel", defaultValue: "Cancel"), role: .cancel) {}
+            Button(String(localized: "security.auth.keyless_inference.confirm_button",
+                          defaultValue: "I Understand",
+                          comment: "Button that accepts the keyless inference warning"),
+                   role: .destructive) {
+                Task { await vm.setAllowUnauthenticatedInference(true, client: client) }
+            }
+        } message: {
+            Text(String(localized: "security.auth.keyless_inference.confirm_message",
+                        defaultValue: "Anyone who can reach this server will be able to use inference APIs, MCP tools, and web search without an API key.\n\nBy turning this on, you acknowledge that the server will be exposed to attacks from the network, that you understand you are removing this security protection, and that you have put appropriate security measures in place.",
+                        comment: "Warning shown before enabling keyless inference"))
         }
     }
 }
@@ -270,7 +342,7 @@ private struct SubKeysSection: View {
                               placeholder: String(localized: "security.sub_keys.name_placeholder",
                                                   defaultValue: "Claude Code on laptop",
                                                   comment: "Placeholder text for sub-key name input"),
-                              width: 220)
+                              width: .controlMedium)
                 }
                 Row(label: String(localized: "security.sub_keys.key_label",
                                   defaultValue: "Key",
@@ -280,7 +352,7 @@ private struct SubKeysSection: View {
                                   placeholder: String(localized: "security.sub_keys.key_placeholder",
                                                       defaultValue: "sk-omlx-sub-…",
                                                       comment: "Placeholder text inside the sub-key value input"),
-                                  mono: true, width: 220)
+                                  mono: true, width: .controlMedium)
                         Button {
                             newKey = APIKeyGenerator.random()
                         } label: {
@@ -336,7 +408,7 @@ private struct SubKeysSection: View {
                     Text(String(localized: "security.sub_keys.empty",
                                 defaultValue: "No sub keys yet.",
                                 comment: "Empty-state text shown when there are no sub-keys"))
-                        .font(.omlxText(12))
+                        .font(.omlxText(DesignTokens.FontSize.callout))
                         .foregroundStyle(theme.textTertiary)
                         .frame(maxWidth: .infinity, alignment: .center)
                         .padding(.vertical, 14)
@@ -352,10 +424,10 @@ private struct SubKeysSection: View {
                                               defaultValue: "(unnamed)",
                                               comment: "Fallback display name for a sub-key with no name set")
                                      : sub.name)
-                                    .font(.omlxText(13, weight: .medium))
+                                    .font(.omlxText(DesignTokens.FontSize.body, weight: .medium))
                                     .foregroundStyle(theme.text)
                                 Text(formatCreatedAt(sub.createdAt))
-                                    .font(.omlxText(11))
+                                    .font(.omlxText(DesignTokens.FontSize.subheadline))
                                     .foregroundStyle(theme.textTertiary)
                             }
                             Spacer(minLength: 8)

@@ -8,21 +8,52 @@ import json
 import re
 from typing import Any, List
 
-from ..exceptions import InvalidRequestError
 from .openai_models import Message
+from .thinking import extract_thinking
 
 # Model families whose chat templates consume message.reasoning_content directly.
 _NATIVE_REASONING_MODEL_TYPES = {
     "minimax_m3",
     "minimax_m3_vl",
+    "qwen4_moe",
     # Inkling's chat template renders history reasoning_content back into
     # <|content_thinking|> blocks.
     "inkling",
     "inkling_mm_model",
+    "inkling2",
+    "inkling2_loop",
     # Muse Glimmer's chat template renders history reasoning_content into
     # <|start|>assistant to=self<|message|> blocks.
     "muse_glimmer",
+    "muse_spark",
+    # K2 requires a reasoning field for every assistant turn.
+    "k2_horizon",
+    # GLM-5.3's chat template renders history reasoning_content into <think> blocks.
+    "glm5_next",
+    # Hy4 templates apply their own native markers and history-retention policy.
+    "hy_v4_vl",
+    "hy_v4_flash",
 }
+
+
+_LONE_SURROGATE_RE = re.compile("[\ud800-\udfff]")
+
+
+def find_lone_surrogate(value: Any, path: str = "") -> str | None:
+    """Return the path of the first string with an unpaired UTF-16 surrogate."""
+    if isinstance(value, str):
+        return (path or "body") if _LONE_SURROGATE_RE.search(value) else None
+    if isinstance(value, dict):
+        for key, item in value.items():
+            found = find_lone_surrogate(item, f"{path}.{key}" if path else str(key))
+            if found:
+                return found
+    elif isinstance(value, (list, tuple)):
+        for i, item in enumerate(value):
+            found = find_lone_surrogate(item, f"{path}[{i}]")
+            if found:
+                return found
+    return None
 
 
 def uses_native_reasoning_content(
@@ -40,18 +71,56 @@ def uses_native_reasoning_content(
         return True
     if engine_model_type in _NATIVE_REASONING_MODEL_TYPES:
         return True
+    # The DeepSeek V4 family DSML encoders render history reasoning_content
+    # into <think> blocks themselves; inlining it into content would render
+    # a second, empty <think></think> ahead of it.
+    for model_type in (config_model_type, engine_model_type):
+        if model_type and model_type.startswith("deepseek_v4"):
+            return True
 
     lowered = (model_name or "").lower()
     return "minimax" in lowered and "m3" in lowered
+
+
+def cache_reasoning_output(
+    settings: Any,
+    *,
+    native_reasoning: bool,
+    chat_template_kwargs: dict[str, Any] | None,
+) -> bool:
+    """Whether a reasoning request's output tokens can prefix-match the next turn."""
+    forced = getattr(settings, "cache_reasoning_output", None)
+    if forced is not None:
+        return bool(forced)
+    preserve_thinking = (chat_template_kwargs or {}).get("preserve_thinking")
+    if preserve_thinking is False:
+        return False
+    return bool(native_reasoning) or preserve_thinking is True
+
+
+_THINKING_OFF_EFFORTS = frozenset({"none", "off"})
 
 
 def merge_reasoning_effort_chat_template_kwargs(
     chat_template_kwargs: dict[str, Any] | None,
     reasoning_effort: Any | None,
 ) -> dict[str, Any] | None:
-    """Forward an API reasoning effort without overriding explicit template kwargs."""
+    """Forward an API reasoning effort without overriding explicit template kwargs.
+
+    ``none`` and ``off`` mean no reasoning in the OpenAI API, so they also set
+    the template's off switch (``enable_thinking=False``). The effort is still
+    forwarded for templates that read it directly and ignore ``enable_thinking``.
+    An explicit ``enable_thinking`` or ``reasoning_effort`` in the template
+    kwargs still wins.
+    """
     merged = dict(chat_template_kwargs or {})
     if reasoning_effort is not None:
+        if (
+            isinstance(reasoning_effort, str)
+            and reasoning_effort.strip().lower() in _THINKING_OFF_EFFORTS
+            and "reasoning_effort" not in merged
+        ):
+            merged.setdefault("enable_thinking", False)
         merged.setdefault("reasoning_effort", reasoning_effort)
     return merged or None
 
@@ -75,13 +144,16 @@ def detect_and_strip_partial(messages: list[dict]) -> bool:
     Returns:
         True if the final message is an assistant message with ``partial=True``.
     """
+    # Prompt-only VLM formats render each message to a plain string.
     is_partial = (
         bool(messages)
+        and isinstance(messages[-1], dict)
         and messages[-1].get("role") == "assistant"
         and messages[-1].get("partial", False)
     )
     for msg in messages:
-        msg.pop("partial", None)
+        if isinstance(msg, dict):
+            msg.pop("partial", None)
     return is_partial
 
 
@@ -135,8 +207,6 @@ def clean_output_text(text: str) -> str:
     if not text:
         return text
     text = SPECIAL_TOKENS_PATTERN.sub("", text)
-    from .thinking import extract_thinking
-
     _, content = extract_thinking(text)
     return content.strip()
 
@@ -217,9 +287,18 @@ def _extract_multimodal_content_list(content: list) -> list:
                         }
                     )
             elif item_type == "image":
-                # Anthropic format: convert to OpenAI image_url format
+                image_value = item.get("image")
                 source = item.get("source", {})
-                if source.get("type") == "base64":
+                if isinstance(image_value, str) and image_value:
+                    # Hugging Face / mlx-vlm format: {"type": "image", "image": url}
+                    parts.append(
+                        {
+                            "type": "image_url",
+                            "image_url": {"url": image_value},
+                        }
+                    )
+                elif source.get("type") == "base64":
+                    # Anthropic format: convert to OpenAI image_url format
                     media_type = source.get("media_type", "image/jpeg")
                     data = source.get("data", "")
                     parts.append(
@@ -241,10 +320,20 @@ def _extract_multimodal_content_list(content: list) -> list:
                         }
                     )
             elif item_type in ("video_url", "input_video"):
-                raise InvalidRequestError(
-                    "Video input is not supported by oMLX.",
-                    field="messages",
-                )
+                # model_dump() keeps video_url=None on input_video parts.
+                video_url_value = item.get("video_url") or item.get("input_video")
+                url = None
+                if isinstance(video_url_value, str):
+                    url = video_url_value
+                elif isinstance(video_url_value, dict):
+                    url = video_url_value.get("url")
+                if url:
+                    parts.append(
+                        {
+                            "type": "video_url",
+                            "video_url": {"url": url},
+                        }
+                    )
     return parts
 
 
@@ -637,12 +726,44 @@ def _rewrite_user_content_with_note(
     return rewritten
 
 
+# Claude Code sends this marker with a new N on every request.
+# Nothing reads it, and it breaks prefix reuse, so it is stripped.
+_TOTAL_TOKENS_MARKER_RE = re.compile(
+    r"\n{0,2}<total_tokens>\d+ tokens left</total_tokens>"
+)
+
+
+def _strip_client_budget_markers(text: str) -> str:
+    """Remove Claude Code per-request token-budget markers from system text."""
+    if "<total_tokens>" not in text:
+        return text
+
+    return _TOTAL_TOKENS_MARKER_RE.sub("", text)
+
+
+def _drop_client_budget_markers(messages: list[dict]) -> list[dict]:
+    """Strip budget markers from system content and drop marker-only messages."""
+    kept: list[dict] = []
+    for msg in messages:
+        if _is_system_role(msg.get("role")):
+            content = msg.get("content")
+            if isinstance(content, str) and "<total_tokens>" in content:
+                stripped = _strip_client_budget_markers(content)
+                if not stripped.strip():
+                    continue
+                msg = {**msg, "content": stripped}
+        kept.append(msg)
+    return kept
+
+
 def _downgrade_mid_system_to_user_notes(messages: list[dict]) -> list[dict] | None:
     """Move unsupported non-leading system runs into adjacent safe user text.
 
     This keeps the native chat template/tool rendering path intact while making
-    volatile tail notes cache-friendly. It deliberately refuses tool-call
-    boundaries and multimodal user content, where changing roles is too risky.
+    volatile tail notes cache-friendly. A note after a tool result becomes its
+    own user turn, the same shape as text sent next to an Anthropic
+    tool_result. It deliberately refuses positions between a tool call and its
+    results and multimodal user content, where changing roles is too risky.
     """
     rewritten: list[dict] = []
     seen_non_system = False
@@ -673,12 +794,12 @@ def _downgrade_mid_system_to_user_notes(messages: list[dict]) -> list[dict] | No
             continue
 
         note = _format_system_note(parts)
+        prev_msg = rewritten[-1] if rewritten else None
         next_msg = messages[i] if i < len(messages) else None
         next_role = next_msg.get("role") if next_msg is not None else None
+        before_assistant_turn = next_msg is None or next_role == "assistant"
 
-        if _is_safe_user_note_target(rewritten[-1] if rewritten else None) and (
-            next_msg is None or next_role == "assistant"
-        ):
+        if _is_safe_user_note_target(prev_msg) and before_assistant_turn:
             rewritten[-1] = _rewrite_user_content_with_note(
                 rewritten[-1],
                 note,
@@ -687,7 +808,7 @@ def _downgrade_mid_system_to_user_notes(messages: list[dict]) -> list[dict] | No
             continue
 
         if _is_safe_user_note_target(next_msg):
-            if _message_has_tool_calls(rewritten[-1] if rewritten else None):
+            if _message_has_tool_calls(prev_msg):
                 return None
             rewritten.append(
                 _rewrite_user_content_with_note(
@@ -698,6 +819,10 @@ def _downgrade_mid_system_to_user_notes(messages: list[dict]) -> list[dict] | No
             )
             seen_non_system = True
             i += 1
+            continue
+
+        if prev_msg and prev_msg.get("role") == "tool" and before_assistant_turn:
+            rewritten.append({"role": "user", "content": note})
             continue
 
         return None
@@ -712,7 +837,6 @@ def prepare_system_messages_for_template(
     tools: list[dict] | None = None,
     chat_template_kwargs: dict[str, Any] | None = None,
     is_partial: bool = False,
-    merge_consecutive_roles: bool = True,
     unsupported_mid_system_policy: str = "strict",
 ) -> list[dict]:
     """Preserve cache-friendly mid-system turns when the template supports them.
@@ -721,15 +845,12 @@ def prepare_system_messages_for_template(
     native reminder role. Unsupported placements or templates then use the
     configured strict or user-note fallback.
     """
-    messages = [dict(msg) for msg in messages]
+    messages = _drop_client_budget_markers([dict(msg) for msg in messages])
     if unsupported_mid_system_policy not in {"strict", "user_note_safe"}:
         unsupported_mid_system_policy = "strict"
 
     def strict_fallback() -> list[dict]:
-        prepared = _consolidate_system_messages(messages)
-        if merge_consecutive_roles:
-            prepared = _merge_consecutive_roles(prepared)
-        return prepared
+        return _merge_consecutive_roles(_consolidate_system_messages(messages))
 
     def unsupported_fallback() -> list[dict]:
         if unsupported_mid_system_policy == "user_note_safe":
@@ -739,9 +860,7 @@ def prepare_system_messages_for_template(
                 # consecutive system messages so strict templates (Qwen3.6+)
                 # that require a single leading system message don't fail.
                 prepared = _merge_consecutive_system_messages(prepared)
-                if merge_consecutive_roles:
-                    prepared = _merge_consecutive_roles(prepared)
-                return prepared
+                return _merge_consecutive_roles(prepared)
         return strict_fallback()
 
     if not is_partial and has_nonleading_system_message(messages):
@@ -756,6 +875,9 @@ def prepare_system_messages_for_template(
                 relocated = None
             if relocated is not None:
                 messages = [dict(msg) for msg in relocated]
+        # The engine renders later system messages in place wherever they are.
+        if getattr(tokenizer, "_omlx_supports_mid_system_messages", None) is True:
+            return _merge_consecutive_system_messages(messages)
 
     placements = _mid_system_placement_kinds(messages)
     if not placements:
@@ -837,6 +959,36 @@ def _consolidate_system_messages(messages: list[dict]) -> list[dict]:
     return [merged_system] + non_system
 
 
+def _sort_tool_messages_by_call_order(
+    messages: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """Sort each run of tool messages into the preceding assistant's tool_calls order."""
+    ordered: list[dict[str, Any]] = []
+    call_order: dict[str, int] = {}
+    run: list[dict[str, Any]] = []
+
+    def flush() -> None:
+        run.sort(key=lambda m: call_order.get(m.get("tool_call_id", ""), float("inf")))
+        ordered.extend(run)
+        run.clear()
+
+    for msg in messages:
+        if msg.get("role") == "tool":
+            run.append(msg)
+            continue
+        flush()
+        if msg.get("role") == "assistant":
+            call_order = {
+                call.get("id"): index
+                for index, call in enumerate(msg.get("tool_calls") or [])
+                if call.get("id")
+            }
+        ordered.append(msg)
+
+    flush()
+    return ordered
+
+
 def _merge_consecutive_roles(messages: list[dict]) -> list[dict]:
     """Merge consecutive messages with the same mergeable role.
 
@@ -912,8 +1064,6 @@ def _apply_reasoning_reconstruction(
         text = content if isinstance(content, str) else ""
         if isinstance(content, list):
             text = _extract_text_from_content_list(content)
-        from .thinking import extract_thinking
-
         inline_reasoning, inline_content = extract_thinking(text)
         if inline_reasoning:
             return inline_content, inline_reasoning
@@ -921,6 +1071,10 @@ def _apply_reasoning_reconstruction(
     text = content if isinstance(content, str) else ""
     if isinstance(content, list):
         text = _extract_text_from_content_list(content)
+    # Clients may echo the same reasoning inline and as a field. Keep one copy.
+    inline_reasoning, inline_content = extract_thinking(text)
+    if inline_reasoning and inline_reasoning.strip() == reasoning.strip():
+        return (inline_content, reasoning) if native else (text, None)
     if native:
         return text, reasoning
     return f"<think>\n{reasoning}\n</think>\n\n{text}", None
@@ -1110,6 +1264,7 @@ def extract_text_content(
     processed_messages = _drop_void_assistant_messages(processed_messages)
     if consolidate_system_messages:
         processed_messages = _consolidate_system_messages(processed_messages)
+    processed_messages = _sort_tool_messages_by_call_order(processed_messages)
     return _merge_consecutive_roles(processed_messages)
 
 
@@ -1265,9 +1420,9 @@ def extract_multimodal_content(
         if isinstance(content, str):
             processed_messages.append({"role": role, "content": content, **_extra})
         elif isinstance(content, list):
-            # Preserve image_url and input_audio parts for VLM processing
+            # Preserve image, video, and audio parts for VLM processing.
             multimodal_parts = _extract_multimodal_content_list(content)
-            multimodal_types = {"image_url", "input_audio"}
+            multimodal_types = {"image_url", "video_url", "input_audio"}
             has_multimodal = any(
                 p.get("type") in multimodal_types for p in multimodal_parts
             )
@@ -1288,7 +1443,8 @@ def extract_multimodal_content(
     processed_messages = _drop_void_assistant_messages(processed_messages)
     if consolidate_system_messages:
         processed_messages = _consolidate_system_messages(processed_messages)
-    return processed_messages
+    processed_messages = _sort_tool_messages_by_call_order(processed_messages)
+    return _merge_consecutive_roles(processed_messages)
 
 
 # =============================================================================
@@ -1344,6 +1500,41 @@ def _wrap_truncated_for_harmony(truncated_text: str) -> dict:
             "truncated": f"Showing {match.group(2)} of {match.group(1)} tokens",
         }
     return {"output": truncated_text}
+
+
+_K2_THINKING_FIELDS = (
+    "think",
+    "think_fast",
+    "think_faster",
+    "reasoning",
+    "reasoning_content",
+)
+
+
+def extract_k2_horizon_messages(
+    messages: list[Any],
+    max_tool_result_tokens: int | None = None,
+    tokenizer: Any | None = None,
+    consolidate_system_messages: bool = True,
+) -> list[dict]:
+    """Give every assistant turn the thinking field the K2 Horizon template requires."""
+    if any(not isinstance(msg, dict) for msg in messages):
+        processed = extract_text_content(
+            messages,
+            max_tool_result_tokens,
+            tokenizer,
+            native_reasoning_content=True,
+            consolidate_system_messages=consolidate_system_messages,
+        )
+    else:
+        processed = [dict(msg) for msg in messages]
+
+    for msg in processed:
+        if msg.get("role") != "assistant":
+            continue
+        if not any(isinstance(msg.get(field), str) for field in _K2_THINKING_FIELDS):
+            msg["reasoning_content"] = ""
+    return processed
 
 
 def extract_harmony_messages(

@@ -2,6 +2,8 @@
 """Tests for the admin benchmark module."""
 
 import asyncio
+import contextvars
+import heapq
 import json
 import logging
 import time
@@ -25,7 +27,9 @@ from omlx.admin.benchmark import (
     _generate_prompt,
     _load_bench_corpus,
     _log_ane_benchmark_trace,
+    _prefill_helper_details,
     _run_batch_test,
+    _setting_feature_flags,
     _run_single_test,
     _upload_model_name,
     _upload_model_repo,
@@ -591,6 +595,40 @@ class TestRunSingleTest:
         assert metrics["gen_tps"] is None
         assert metrics["tpot_ms"] is None
 
+    @pytest.mark.asyncio
+    async def test_early_stop_burst_has_no_decode_rate(self):
+        """Two queued MTP tokens then EOS must not report a burst rate as tg."""
+
+        class EarlyStopEngine:
+            async def stream_generate(self, **kwargs):
+                for count, at in ((1, 1.0), (2, 1.0004)):
+                    yield SimpleNamespace(
+                        completion_tokens=count,
+                        prompt_tokens=1024,
+                        cached_tokens=0,
+                        generated_at=at,
+                        generated_until=at,
+                    )
+                yield SimpleNamespace(
+                    completion_tokens=2,
+                    prompt_tokens=1024,
+                    cached_tokens=0,
+                    finished=True,
+                    finish_reason="stop",
+                )
+
+        with patch("omlx.admin.benchmark.time.perf_counter", side_effect=[0.0, 1.05]):
+            metrics = await _run_single_test(
+                EarlyStopEngine(),
+                prompt=[0] * 1024,
+                max_tokens=128,
+                pp_len=1024,
+            )
+
+        assert metrics["completion_tokens"] == 2
+        assert metrics["gen_tps"] is None
+        assert metrics["tpot_ms"] is None
+
 
 class TestRunBatchTest:
     @pytest.mark.asyncio
@@ -738,7 +776,10 @@ class _FakeBenchEnginePool:
     def get_loaded_model_ids(self):
         return []
 
-    async def get_engine(self, model_id, force_lm=False):
+    def get_entry(self, model_id):
+        return SimpleNamespace(config_model_type="llama")
+
+    async def get_engine(self, model_id, force_lm=False, runtime_settings=None):
         self.force_lm_values.append(force_lm)
         return self._engine
 
@@ -822,16 +863,22 @@ class TestBenchmarkEngineSelection:
         assert run.status == "completed"
 
     @pytest.mark.asyncio
-    async def test_run_benchmark_pins_speed_priority_and_restores(self):
+    async def test_run_benchmark_pins_throughput_modes_and_restores(self):
         """Throughput runs force prefill speed priority (no throttle
-        shrinking mid-measurement) and restore the previous mode after."""
+        shrinking mid-measurement) and Prefill First (no staggered batch
+        prefills), and restore the previous modes after."""
         pool = _FakeBenchEnginePool()
-        pool._scheduler_config = SimpleNamespace(prefill_speed_priority=False)
+        pool._scheduler_config = SimpleNamespace(
+            prefill_speed_priority=False, decode_fairness=True
+        )
         seen = []
 
         class _Recorder(_FakeBenchEngine):
             async def stream_generate(self, **kwargs):
-                seen.append(pool._scheduler_config.prefill_speed_priority)
+                config = pool._scheduler_config
+                seen.append(
+                    config.prefill_speed_priority and not config.decode_fairness
+                )
                 yield SimpleNamespace(
                     completion_tokens=1,
                     prompt_tokens=1024,
@@ -852,8 +899,9 @@ class TestBenchmarkEngineSelection:
             await run_benchmark(run, pool)
 
         assert run.status == "completed"
-        assert seen and all(seen), "speed priority must be pinned during the run"
+        assert seen and all(seen), "both modes must be pinned during the run"
         assert pool._scheduler_config.prefill_speed_priority is False
+        assert pool._scheduler_config.decode_fairness is True
 
     @pytest.mark.asyncio
     async def test_batch_request_skips_engine_with_none_scheduler_core(self):
@@ -1007,6 +1055,21 @@ class TestDeriveFeatureFlags:
             {"key": "turboquant_kv_4bit", "label": "TurboQuant KV 4-bit"}
         ]
 
+    @pytest.mark.parametrize("bits", [4, 8])
+    def test_affine_formats_have_their_own_feature_label(self, bits):
+        settings = SimpleNamespace(
+            turboquant_kv_enabled=True,
+            turboquant_kv_scheme=f"affine{bits}",
+            turboquant_kv_bits=bits,
+        )
+        assert _detect_experimental_features(settings) == [f"affine{bits}"]
+        assert _derive_feature_flags(settings) == [
+            {
+                "key": f"affine{bits}_kv_{bits}bit",
+                "label": f"Affine{bits} KV {bits}-bit",
+            }
+        ]
+
     def test_qwen_ane_prefill_is_reported_as_acceleration(self):
         settings = SimpleNamespace(qwen35_ane_prefill_enabled=True)
         assert _derive_feature_flags(settings) == [
@@ -1040,6 +1103,63 @@ class TestDeriveFeatureFlags:
         assert _derive_feature_flags(SimpleNamespace()) == []
 
 
+def test_speed_badges_follow_what_the_model_runs_with(monkeypatch):
+    from omlx.admin import benchmark as bench
+    from omlx.model_settings import ModelSettings
+
+    monkeypatch.setattr(bench.quant_fast, "oq_a8_available", lambda: False)
+
+    def keys(**kwargs):
+        return [flag["key"] for flag in _setting_feature_flags(**kwargs)]
+
+    # A8 stays off until saved on, even with a helper.
+    assert keys(
+        model_settings=ModelSettings(), model_type="deepseek_v41", helper_a8=True
+    ) == ["ced_prefill"]
+    on = ModelSettings(a8_prefill_enabled=True)
+    # Without INT8 kernels here, A8 runs only on a helper's layers.
+    assert keys(model_settings=on, model_type="deepseek_v41") == ["ced_prefill"]
+    assert keys(model_settings=on, model_type="deepseek_v41", helper_a8=True) == [
+        "a8_prefill",
+        "ced_prefill",
+    ]
+    off = ModelSettings(
+        a8_prefill_enabled=False, deepseek_v41_ced_prefill_enabled=False
+    )
+    assert keys(model_settings=off, model_type="deepseek_v41", helper_a8=True) == []
+    assert keys(model_settings=on, model_type="llama", helper_a8=True) == []
+
+
+def test_prefill_helper_details_only_while_it_helps():
+    status = {
+        "state": "ready",
+        "name": "M5max",
+        "node_id": "node",
+        "device": "Apple M5 Max",
+        "memory": 128 << 30,
+        "held": 28,
+        "link": "thunderbolt",
+    }
+    from omlx.prefill_helper.manager import PrefillHelperManager
+
+    manager = MagicMock(spec=PrefillHelperManager, fixed_layers=None, a8_min_tokens=128)
+    manager.status.side_effect = lambda: status
+    engine = SimpleNamespace(prefill_helper=manager)
+    # Hardware only: the Mac's name and node id stay local.
+    assert _prefill_helper_details(engine) == {
+        "helper": "Apple M5 Max",
+        "helper_memory_gb": 128,
+        "layers": 28,
+        "split": "auto",
+        "link": "thunderbolt",
+        "a8": True,
+    }
+    status["state"] = "connecting"
+    assert _prefill_helper_details(engine) is None
+    # An engine without a helper manager (a mock answers any attribute).
+    assert _prefill_helper_details(MagicMock()) is None
+
+
 class TestFilterUploadedSettings:
     """Allowlist projection — a denylist would ship every future field."""
 
@@ -1048,13 +1168,17 @@ class TestFilterUploadedSettings:
 
         return ModelSettings(**overrides)
 
+    def test_kv_compression_scheme_is_preserved(self):
+        settings = self._settings(turboquant_kv_enabled=True, turboquant_kv_scheme="affine4")
+        assert _filter_uploaded_settings(settings)["turboquant_kv_scheme"] == "affine4"
+
     def test_performance_fields_are_kept(self):
         out = _filter_uploaded_settings(
             self._settings(
                 turboquant_kv_enabled=True,
                 turboquant_kv_bits=4,
                 mtp_enabled=True,
-                mtp_num_draft_tokens=3,
+                mtp_adaptive_max_depth=3,
                 index_cache_freq=4,
                 guided_grammar_enabled=True,
                 qwen35_ane_prefill_enabled=True,
@@ -1068,7 +1192,7 @@ class TestFilterUploadedSettings:
             )
         )
         assert out["turboquant_kv_bits"] == 4
-        assert out["mtp_num_draft_tokens"] == 3
+        assert out["mtp_adaptive_max_depth"] == 3
         assert out["index_cache_freq"] == 4
         assert out["guided_grammar_enabled"] is True
         assert out["qwen35_ane_prefill_enabled"] is True
@@ -1079,6 +1203,69 @@ class TestFilterUploadedSettings:
         assert out["qwen35_ane_prefill_gdn"] is True
         assert out["qwen35_ane_prefill_gdn_fraction"] == 0.5
         assert out["qwen35_ane_prefill_gdn_max_layers"] == 48
+
+    def test_shareable_performance_fields_are_kept(self):
+        out = _filter_uploaded_settings(
+            self._settings(
+                a8_prefill_enabled=True,
+                a8_prefill_min_tokens=64,
+                moe_expert_offload_enabled=True,
+                moe_expert_offload_resident_fraction=0.5,
+                dflash_draft_window_size=4096,
+                dflash_block_size=8,
+            )
+        )
+        assert out["a8_prefill_enabled"] is True
+        assert out["a8_prefill_min_tokens"] == 64
+        assert out["moe_expert_offload_enabled"] is True
+        assert out["moe_expert_offload_resident_fraction"] == 0.5
+        assert out["dflash_draft_window_size"] == 4096
+        assert out["dflash_block_size"] == 8
+
+    def test_full_snapshot_stays_under_the_size_cap(self):
+        from omlx.admin import benchmark as bench
+
+        out = _filter_uploaded_settings(
+            self._settings(
+                max_context_window=262144,
+                max_tokens=32768,
+                temperature=0.6,
+                top_p=0.95,
+                top_k=20,
+                min_p=0.0,
+                repetition_penalty=1.0,
+                presence_penalty=0.0,
+                enable_thinking=True,
+                thinking_budget_enabled=True,
+                thinking_budget_tokens=8192,
+                reasoning_parser="qwen3",
+                model_type_override="vlm",
+                index_cache_freq=4,
+                turboquant_kv_enabled=True,
+                turboquant_kv_bits=4,
+                specprefill_draft_model="/models/org/Qwen3-0.6B-specprefill-draft",
+                specprefill_keep_pct=0.5,
+                specprefill_threshold=2048,
+                dflash_enabled=True,
+                dflash_draft_model="/models/z-lab/Qwen3.8-27B-DFlash2-b16",
+                dflash_draft_quant_enabled=True,
+                dflash_draft_quant_weight_bits=4,
+                dflash_draft_quant_group_size=64,
+                dflash_draft_window_size=4096,
+                dflash_block_size=16,
+                dflash_verify_mode="adaptive",
+                vlm_mtp_draft_model="gemma-4-26B-A4B-it-assistant",
+                vlm_mtp_draft_block_size=8,
+                qwen35_ane_prefill_max_layers=64,
+            )
+        )
+        assert "temperature" in out, "must not fall back to accelerator flags only"
+        assert (
+            len(json.dumps(out, separators=(",", ":")))
+            <= bench._MAX_UPLOADED_SETTINGS_BYTES
+        )
+        # The site prepends the benchmark_context label; keep headroom for it.
+        assert bench._MAX_UPLOADED_SETTINGS_BYTES + 64 <= 8192
 
     def test_free_text_and_organization_fields_are_dropped(self):
         out = _filter_uploaded_settings(
@@ -1108,6 +1295,24 @@ class TestFilterUploadedSettings:
             "ttl_seconds",
         ):
             assert key not in out
+
+    def test_a_model_type_keeps_its_family_and_reports_resolved_toggles(self):
+        settings = self._settings(
+            deepseek_v41_engram_ssd_offload=True,
+            qwen4_ple_ssd_offload=True,
+            activation_fp16_enabled=True,
+            gpu_power_limit_w=60,
+        )
+        out = _filter_uploaded_settings(settings, "deepseek_v41")
+        # Unset A8 reports off and unset CED reports on.
+        assert out["a8_prefill_enabled"] is False
+        assert out["deepseek_v41_ced_prefill_enabled"] is True
+        assert out["deepseek_v41_engram_ssd_offload"] is True
+        assert "qwen4_ple_ssd_offload" not in out
+        assert out["activation_fp16_enabled"] is True and out["gpu_power_limit_w"] == 60
+        other = _filter_uploaded_settings(settings, "llama")
+        assert "a8_prefill_enabled" not in other
+        assert not [k for k in other if k.startswith(("deepseek_v41_", "qwen4_"))]
 
     def test_grammar_body_is_dropped_but_the_toggle_is_kept(self):
         out = _filter_uploaded_settings(
@@ -1142,16 +1347,21 @@ class TestFilterUploadedSettings:
     def test_non_settings_object_returns_none(self):
         assert _filter_uploaded_settings(SimpleNamespace()) is None
 
-    def test_oversized_snapshot_falls_back_to_accelerator_flags(self):
+    @pytest.mark.parametrize("scheme", ["turboquant", "affine4"])
+    def test_oversized_snapshot_falls_back_to_accelerator_flags(self, scheme):
         # The fallback keeps every accelerator toggle, disabled ones included:
         # knowing a feature was off is as useful as knowing it was on.
-        settings = self._settings(mtp_enabled=True, turboquant_kv_enabled=True)
+        settings = self._settings(
+            mtp_enabled=True, turboquant_kv_enabled=True, turboquant_kv_scheme=scheme
+        )
         with patch("omlx.admin.benchmark._MAX_UPLOADED_SETTINGS_BYTES", 10):
             out = _filter_uploaded_settings(settings)
         assert out == {
             "dflash_enabled": False,
             "specprefill_enabled": False,
             "turboquant_kv_enabled": True,
+            "turboquant_kv_scheme": scheme,
+            "turboquant_kv_bits": 4,
             "mtp_enabled": True,
             "vlm_mtp_enabled": False,
             "qwen35_ane_prefill_enabled": False,
@@ -2228,3 +2438,257 @@ class TestAneBenchmarkTrace:
         assert "configured_layers=64" in mlp_line
         assert "compiled_layers=unknown" in mlp_line
         assert "expected_operations=64" in mlp_line
+
+
+# =============================================================================
+# Batch tests wider than the concurrent-request cap (#5311)
+# =============================================================================
+
+
+# The virtual time of the token the current stream last received.
+_STREAM_NOW = contextvars.ContextVar("stream_now", default=None)
+
+
+class _CappedCore:
+    """Engine core that admits `cap` requests at a time, like the scheduler.
+
+    Each admitted request prefills for `prefill_s`, then emits one token per
+    `step_s`. Requests beyond the cap wait in the queue. `perf_counter` is a
+    virtual clock on that schedule, so timings do not depend on the runner.
+    """
+
+    def __init__(self, cap, prefill_s=0.05, step_s=0.005):
+        self.cap = cap
+        self.prefill_s = prefill_s
+        self.step_s = step_s
+        self._sem = None
+        self._requests = {}
+        self.running = 0
+        self.peak_running = 0
+        self.latest = 0.0
+        self._free_slots = []
+
+    def perf_counter(self):
+        """A stream reads its own token times; any other caller the latest one."""
+        now = _STREAM_NOW.get()
+        return self.latest if now is None else now
+
+    async def add_request(self, prompt, sampling_params, skip_cache_store=False):
+        request_id = f"request-{len(self._requests)}"
+        self._requests[request_id] = (
+            len(prompt),
+            sampling_params.max_tokens,
+            self.latest,
+        )
+        return request_id
+
+    async def stream_outputs(self, request_id):
+        if self._sem is None:
+            self._sem = asyncio.Semaphore(self.cap)
+        prompt_len, max_tokens, submitted = self._requests[request_id]
+        async with self._sem:
+            self.running += 1
+            self.peak_running = max(self.peak_running, self.running)
+            # A slot frees when the request holding it ends, whichever that is.
+            freed = heapq.heappop(self._free_slots) if self._free_slots else 0.0
+            decode_start = max(submitted, freed) + self.prefill_s
+            try:
+                await asyncio.sleep(self.prefill_s)
+                for count in range(1, max_tokens + 1):
+                    await asyncio.sleep(self.step_s)
+                    now = decode_start + count * self.step_s
+                    self.latest = max(self.latest, now)
+                    _STREAM_NOW.set(now)
+                    yield SimpleNamespace(
+                        completion_tokens=count,
+                        prompt_tokens=prompt_len,
+                        finished=count == max_tokens,
+                    )
+            finally:
+                heapq.heappush(
+                    self._free_slots, decode_start + max_tokens * self.step_s
+                )
+                self.running -= 1
+
+
+class TestBatchWiderThanConcurrencyCap:
+    @pytest.mark.asyncio
+    async def test_queued_batch_does_not_inflate_tg_tps(self):
+        """8 requests on a cap of 2 run in 4 waves. The tokens of all waves
+        must not be divided by the decode time of the last wave only: that
+        reported about 4x the real throughput."""
+        core = _CappedCore(cap=2)
+        engine = SimpleNamespace(_engine=core)
+
+        async def run(batch_size):
+            return await _run_batch_test(
+                engine=engine,
+                prompts=[[0] * 1024] * batch_size,
+                prompt_tokens=1024,
+                max_tokens=20,
+                batch_size=batch_size,
+            )
+
+        with patch("omlx.admin.benchmark.time.perf_counter", core.perf_counter):
+            two = await run(2)
+            eight = await run(8)
+
+        assert core.peak_running == 2
+        assert eight["total_gen_tokens"] == 160
+        # Same cap, same real throughput: two rows at one token per step each,
+        # where dividing every wave's tokens by the last wave reported ~4x.
+        assert two["tg_tps"] == pytest.approx(2 / core.step_s, rel=0.01)
+        assert eight["tg_tps"] == pytest.approx(two["tg_tps"], rel=0.01)
+
+    def test_tokens_after_counts_only_later_tokens(self):
+        from omlx.admin.benchmark import _tokens_after
+
+        timeline = [(1.0, 1), (2.0, 2), (3.0, 3), (4.0, 4)]
+        assert _tokens_after(timeline, 0.5) == 4
+        assert _tokens_after(timeline, 2.0) == 2
+        assert _tokens_after(timeline, 5.0) == 0
+        assert _tokens_after([], 1.0) == 0
+
+    @pytest.mark.asyncio
+    async def test_external_queued_stream_outside_window_is_not_counted(self):
+        """A remote server that queued one stream behind the other: the
+        first stream finished before the second started, so it decoded
+        nothing inside the generation window."""
+        from omlx.admin.benchmark import _run_external_batch_test
+        from omlx.admin.external_api import StreamStats
+
+        first = StreamStats(
+            prompt_tokens=1000,
+            completion_tokens=100,
+            cached_tokens=0,
+            start_time=0.0,
+            first_content_time=0.5,
+            last_content_time=1.5,
+            end_time=1.5,
+            text="x" * 16,
+            content_observed=True,
+        )
+        second = StreamStats(
+            prompt_tokens=1000,
+            completion_tokens=100,
+            cached_tokens=0,
+            start_time=0.0,
+            first_content_time=2.0,
+            last_content_time=3.0,
+            end_time=3.0,
+            text="x" * 16,
+            content_observed=True,
+        )
+        client = MagicMock()
+        client.stream_chat_completion = AsyncMock(side_effect=[first, second])
+
+        clock = iter([0.0, 3.0])  # wall_start, wall_end
+        with patch(
+            "omlx.admin.benchmark.time.perf_counter",
+            side_effect=lambda: next(clock, 3.0),
+        ):
+            result = await _run_external_batch_test(
+                client=client,
+                prompts=["p1", "p2"],
+                max_tokens=100,
+                batch_size=2,
+            )
+
+        # Window 2.0..3.0 holds only the second stream's 100 tokens.
+        assert result["tg_tps"] == pytest.approx(100.0, abs=0.1)
+
+
+class _CapPool(_FakeBenchEnginePool):
+    """Bench pool with a live concurrent-request cap, like EnginePool."""
+
+    def __init__(self, cap, engine):
+        super().__init__(engine=engine)
+        self._scheduler_config = SimpleNamespace(
+            prefill_speed_priority=False, max_num_seqs=cap
+        )
+        self.applied = []
+
+    async def apply_max_concurrent_requests(self, value):
+        self.applied.append(value)
+        self._scheduler_config.max_num_seqs = value
+        self._engine._engine.cap = value
+
+
+class _CapEngine(_FakeBenchEngine):
+    def __init__(self, cap):
+        self._engine = _CappedCore(cap=cap, prefill_s=0.001, step_s=0.001)
+
+
+def _batch_run(batch_sizes):
+    return BenchmarkRun(
+        bench_id="bench-cap",
+        request=BenchmarkRequest(
+            model_id="m",
+            prompt_lengths=[1024],
+            generation_length=4,
+            batch_sizes=batch_sizes,
+        ),
+    )
+
+
+class TestBenchmarkConcurrencyLift:
+    @pytest.mark.asyncio
+    async def test_batch_phase_raises_cap_and_restores_it(self):
+        pool = _CapPool(cap=2, engine=_CapEngine(cap=2))
+        run = _batch_run([2, 4, 8])
+
+        with patch("omlx.admin.benchmark._upload_to_omlx_ai", AsyncMock()):
+            await run_benchmark(run, pool)
+
+        assert run.status == "completed"
+        assert pool._engine._engine.peak_running == 8
+        assert pool.applied == [8, 2]
+        assert pool._scheduler_config.max_num_seqs == 2
+
+    @pytest.mark.asyncio
+    async def test_wide_enough_cap_is_left_alone(self):
+        pool = _CapPool(cap=16, engine=_CapEngine(cap=16))
+        run = _batch_run([2, 8])
+
+        with patch("omlx.admin.benchmark._upload_to_omlx_ai", AsyncMock()):
+            await run_benchmark(run, pool)
+
+        assert run.status == "completed"
+        assert pool.applied == []
+        assert pool._scheduler_config.max_num_seqs == 16
+
+    @pytest.mark.asyncio
+    async def test_cap_changed_during_run_is_kept(self):
+        pool = _CapPool(cap=2, engine=_CapEngine(cap=2))
+        run = _batch_run([8])
+        real_apply = pool.apply_max_concurrent_requests
+
+        async def user_changes_cap(value):
+            await real_apply(value)
+            pool._scheduler_config.max_num_seqs = 12  # settings page, mid-run
+
+        pool.apply_max_concurrent_requests = user_changes_cap
+
+        with patch("omlx.admin.benchmark._upload_to_omlx_ai", AsyncMock()):
+            await run_benchmark(run, pool)
+
+        assert pool.applied == [8]
+        assert pool._scheduler_config.max_num_seqs == 12
+
+    @pytest.mark.asyncio
+    async def test_cap_restored_when_batch_phase_fails(self):
+        pool = _CapPool(cap=2, engine=_CapEngine(cap=2))
+        run = _batch_run([8])
+
+        with (
+            patch("omlx.admin.benchmark._upload_to_omlx_ai", AsyncMock()),
+            patch(
+                "omlx.admin.benchmark._run_batch_test",
+                AsyncMock(side_effect=RuntimeError("boom")),
+            ),
+        ):
+            await run_benchmark(run, pool)
+
+        assert run.status == "error"
+        assert pool.applied == [8, 2]
+        assert pool._scheduler_config.max_num_seqs == 2

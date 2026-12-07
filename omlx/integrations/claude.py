@@ -99,8 +99,12 @@ class ClaudeCodeIntegration(Integration):
         env["ANTHROPIC_AUTH_TOKEN"] = ctx.auth_token
         env["ANTHROPIC_API_KEY"] = ""
         env["CLAUDE_CODE_ATTRIBUTION_HEADER"] = "0"
+        # Allows automode to work without generating Claude server message.
+        env["CLAUDE_CODE_AUTO_MODE_SERVER"] = "0"
         # Large timeout for local model inference (model loading + generation).
         env["API_TIMEOUT_MS"] = "3000000"
+        if ctx.model:
+            env["ANTHROPIC_MODEL"] = ctx.model
 
         if ctx.cross_session:
             # Cross-session messaging (ListAgents/SendMessage) needs telemetry
@@ -144,7 +148,9 @@ class ClaudeCodeIntegration(Integration):
             env["CLAUDE_CODE_SUBAGENT_MODEL"] = subagent_model
 
         if ctx.context_window:
-            env["CLAUDE_CODE_AUTO_COMPACT_WINDOW"] = str(ctx.context_window)
+            # Claude Code warns at startup when this is outside [100k, 1M].
+            if 100_000 <= ctx.context_window <= 1_000_000:
+                env["CLAUDE_CODE_AUTO_COMPACT_WINDOW"] = str(ctx.context_window)
             # Claude Code (2.1.220+) reads CLAUDE_CODE_MAX_CONTEXT_TOKENS to
             # set the *detected* context window for custom model IDs that
             # don't canonicalize to "claude-*"; auto-compact then fires at
@@ -159,6 +165,17 @@ class ClaudeCodeIntegration(Integration):
             env["CLAUDE_CODE_MAX_CONTEXT_TOKENS"] = str(ctx.context_window)
 
         binary = self._find_claude_binary()
+        extra_args = list(ctx.extra_args)
+        # Local prefill can exceed the plan classifier's request deadline.
+        # Use manual approval during planning unless the caller supplies settings.
+        if not any(
+            a == "--settings" or a.startswith("--settings=") for a in extra_args
+        ):
+            extra_args = [
+                "--settings",
+                '{"useAutoModeDuringPlan":false}',
+                *extra_args,
+            ]
         # Deny the LSP tool. Claude Code attaches its full schema to the tools
         # array the moment a language server connects mid-session; tool schemas
         # render into the system region of the prompt, so that one insertion
@@ -167,7 +184,6 @@ class ClaudeCodeIntegration(Integration):
         # cache stability is the better default here. Skip it when the caller
         # already passes their own --disallowedTools so we never fight their
         # choice or duplicate the flag.
-        extra_args = list(ctx.extra_args)
         if not any(
             a in ("--disallowedTools", "--disallowed-tools") for a in extra_args
         ):

@@ -34,6 +34,14 @@ _MTP_PREFIXES = (
     "model.mtp.",
     "mtp.",
 )
+# mlx-lm: its Qwen4 conversion saves the text model at the top level.
+_MLX_LM_PREFIXES = (
+    ("model.vision_tower.", "vision_tower."),
+    ("model.", "language_model.model."),
+    ("lm_head.", "language_model.lm_head."),
+)
+_MLX_LM_NGRAM_TABLE_RE = re.compile(r"\.ngram_embedding\.(\d+)\.")
+_PLE_ID_CONSTANTS = ("layer_multipliers", "ngram_heads_vocab_sizes", "ngram_heads_offsets")
 _RMSNORM_CENTER_ANCHOR_RE = re.compile(
     r"^language_model\.model\.layers\.\d+"
     r"\.attn_hyper_connection\.hc_norm\.weight$"
@@ -105,9 +113,19 @@ def _normalize_ones_centered_rmsnorm_weights(model, weights):
             )
         return
 
+    logger.info(
+        "Canonicalized %d ones-centered Qwen4-Exp RMSNorm tensors "
+        "(%d anchors, median %.4f)",
+        _recenter_rmsnorm_weights(model, weights),
+        len(anchors),
+        median_value,
+    )
+
+
+def _recenter_rmsnorm_weights(model, weights) -> int:
     target_keys = {
         f"{path}.weight"
-        for path, module in named_modules()
+        for path, module in model.named_modules()
         if isinstance(module, Qwen4ExpRMSNorm)
     }
     normalized = 0
@@ -117,31 +135,71 @@ def _normalize_ones_centered_rmsnorm_weights(model, weights):
             value.dtype, mx.floating
         ):
             continue
-        # Keep the residual in FP32. Subtracting in BF16 can lose information
-        # for direct gamma values below 0.5, which occur in the trained MTP head.
-        weights[key] = value.astype(mx.float32) - 1.0
+        # Subtract in FP32: in BF16 it can lose information for direct gamma
+        # values below 0.5, which occur in the trained MTP head. Keep the
+        # checkpoint dtype when it holds the residual exactly (gammas in
+        # [0.5, 2] always do), so 1 + weight is unchanged and BF16-only kernels
+        # such as the fused hyper-connection norm still apply.
+        residual = value.astype(mx.float32) - 1.0
+        narrow = residual.astype(value.dtype)
+        exact = mx.array_equal(narrow.astype(mx.float32), residual).item()
+        weights[key] = narrow if exact else residual
         normalized += 1
+    return normalized
 
-    logger.info(
-        "Canonicalized %d ones-centered Qwen4-Exp RMSNorm tensors "
-        "(%d anchors, median %.4f)",
-        normalized,
-        len(anchors),
-        median_value,
-    )
+
+def _from_mlx_lm_layout(model, weights):
+    """Runtime names and splits for a checkpoint saved by mlx-lm's Qwen4 port."""
+    if not any(key.startswith("model.layers.") for key in weights):
+        return weights
+    text = model.config.text_config
+    renamed = {}
+    for key, value in weights.items():
+        for old, new in _MLX_LM_PREFIXES:
+            if key.startswith(old):
+                key = new + key[len(old) :]
+                break
+        renamed[_MLX_LM_NGRAM_TABLE_RE.sub(r".ngram_embedding.shards.\1.", key)] = value
+    # mlx-lm: appends each block's injection rows to its mix-down projection.
+    for key in [k for k in renamed if "_hyper_connection.input_mix_weight_down." in k]:
+        stacked = renamed[key]
+        if stacked.shape[0] > text.hc_lowrank:
+            inject = key.replace("input_mix_weight_down", "block_inject_weight")
+            renamed[key] = stacked[: text.hc_lowrank]
+            renamed[inject] = stacked[text.hc_lowrank :]
+    # mlx-lm: drops the n-gram id constants, which the config determines.
+    for path, module in model.named_modules():
+        if path.endswith("ple.ple_embedding"):
+            for name in _PLE_ID_CONSTANTS:
+                renamed.setdefault(f"{path}.{name}", getattr(module, name))
+    # mlx-lm: stores each Qwen4ExpRMSNorm weight as 1 + weight.
+    _recenter_rmsnorm_weights(model, renamed)
+    patch_key = "vision_tower.patch_embed.proj.weight"
+    if patch_key in renamed and renamed[patch_key].ndim == 2:
+        vision = model.config.vision_config
+        renamed[patch_key] = renamed[patch_key].reshape(
+            -1,
+            vision.in_channels,
+            vision.temporal_patch_size,
+            vision.patch_size,
+            vision.patch_size,
+        )
+    return renamed
 
 
 class Model(Qwen3_5Model):
     def __init__(self, config: ModelConfig):
         nn.Module.__init__(self)
         self.config = config
-        self.vision_tower = VisionModel(config.vision_config)
+        if config.vision_config is not None:
+            self.vision_tower = VisionModel(config.vision_config)
         self.language_model = LanguageModel(config.text_config, config)
         if get_mtp_runtime().enabled:
             self.mtp = Qwen4ExpMTPModule(config.text_config)
             self.language_model.bind_mtp_owner(self)
 
     def sanitize(self, weights):
+        weights = _from_mlx_lm_layout(self, weights)
         if get_ple_runtime_mode() == "mmap" and not getattr(
             self, "_omlx_preserve_qwen4_ple_for_quantization", False
         ):
@@ -186,7 +244,7 @@ class Model(Qwen3_5Model):
 
         num_experts = int(getattr(self.config.text_config, "num_experts", 0) or 0)
 
-        def stack_experts(prefix):
+        def stack_experts(prefix, expert_count):
             if f"{prefix}.switch_mlp.gate_proj.weight" in weights:
                 return
 
@@ -214,6 +272,17 @@ class Model(Qwen3_5Model):
                             down_key
                         )
                         break
+                for suffix in ("scales", "biases"):
+                    key = f"{prefix}.experts.gate_up_proj.{suffix}"
+                    if key in weights:
+                        gate, up = mx.split(weights.pop(key), 2, axis=-2)
+                        weights[f"{prefix}.switch_mlp.gate_proj.{suffix}"] = gate
+                        weights[f"{prefix}.switch_mlp.up_proj.{suffix}"] = up
+                    key = f"{prefix}.experts.down_proj.{suffix}"
+                    if key in weights:
+                        weights[f"{prefix}.switch_mlp.down_proj.{suffix}"] = (
+                            weights.pop(key)
+                        )
                 return
 
             if f"{prefix}.experts.0.gate_proj.weight" not in weights:
@@ -228,14 +297,17 @@ class Model(Qwen3_5Model):
                             weights.pop(
                                 f"{prefix}.experts.{expert}.{projection}.{suffix}"
                             )
-                            for expert in range(num_experts)
+                            for expert in range(expert_count)
                         ]
                     )
 
         for layer_idx in range(self.config.text_config.num_hidden_layers):
-            stack_experts(f"model.language_model.layers.{layer_idx}.mlp")
+            stack_experts(f"model.language_model.layers.{layer_idx}.mlp", num_experts)
 
         if mtp_enabled:
+            mtp_num_experts = getattr(self.config.text_config, "mtp_num_experts", None)
+            if mtp_num_experts is None:
+                mtp_num_experts = num_experts
             mtp_layer_indices = sorted(
                 {
                     int(key.split(".")[2])
@@ -246,7 +318,7 @@ class Model(Qwen3_5Model):
                 }
             )
             for layer_idx in mtp_layer_indices:
-                stack_experts(f"mtp.layers.{layer_idx}.mlp")
+                stack_experts(f"mtp.layers.{layer_idx}.mlp", mtp_num_experts)
 
         sanitized = {}
         for key, value in weights.items():

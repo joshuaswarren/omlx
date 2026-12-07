@@ -12,7 +12,9 @@ import pytest
 from omlx.patches import mlx_vlm_qwen4_exp_compat as compat
 
 
-def _production_module(bits: int):
+def _production_module(
+    bits: int, group_size: int = 64, dtype=mx.bfloat16, hidden=2560, lowrank=320
+):
     from mlx_vlm.models.qwen4_exp.language import (
         Qwen4ExpGatedResidual,
         Qwen4ExpRMSNorm,
@@ -20,38 +22,37 @@ def _production_module(bits: int):
 
     module = Qwen4ExpGatedResidual.__new__(Qwen4ExpGatedResidual)
     nn.Module.__init__(module)
+    width = 4 * hidden
     module.hc_count = 4
-    module.hidden_size = 2560
-    module.hc_lowrank = 320
+    module.hidden_size = hidden
+    module.hc_lowrank = lowrank
     module.hc_norm = Qwen4ExpRMSNorm(
-        10240,
-        group_size=2560,
+        width,
+        group_size=hidden,
         eps=1e-6,
     )
-    module.hc_norm.weight = (
-        mx.random.normal((10240,)) * 0.02
-    ).astype(mx.bfloat16)
+    module.hc_norm.weight = (mx.random.normal((width,)) * 0.02).astype(dtype)
     module.input_mix_weight_down = nn.QuantizedLinear(
-        10240,
-        320,
+        width,
+        lowrank,
         bias=False,
-        group_size=64,
+        group_size=group_size,
         bits=bits,
         mode="affine",
     )
     module.block_inject_weight = nn.QuantizedLinear(
-        10240,
+        width,
         4,
         bias=False,
-        group_size=64,
+        group_size=group_size,
         bits=bits,
         mode="affine",
     )
     module.input_mix_weight_up = nn.QuantizedLinear(
-        320,
-        10240,
+        lowrank,
+        width,
         bias=False,
-        group_size=64,
+        group_size=group_size,
         bits=bits,
         mode="affine",
     )
@@ -60,44 +61,58 @@ def _production_module(bits: int):
         module.block_inject_weight,
         module.input_mix_weight_up,
     ):
-        projection.scales = projection.scales.astype(mx.bfloat16)
-        projection.biases = projection.biases.astype(mx.bfloat16)
+        projection.scales = projection.scales.astype(dtype)
+        projection.biases = projection.biases.astype(dtype)
     return module
 
 
-@pytest.mark.parametrize("bits", [4, 5, 6, 8])
+@pytest.mark.parametrize(
+    "bits,group_size,dtype",
+    [
+        (4, 32, mx.bfloat16),
+        (5, 64, mx.float16),
+        (6, 64, mx.bfloat16),
+        (8, 32, mx.bfloat16),
+    ],
+)
+@pytest.mark.parametrize("hidden, lowrank", [(2560, 320), (2048, 256)])
 @pytest.mark.skipif(not mx.metal.is_available(), reason="requires Metal")
-def test_qwen4_exact_hybrid_raw_and_full_outputs_are_bit_exact(bits):
+def test_qwen4_exact_hybrid_raw_and_full_outputs_are_bit_exact(
+    bits, group_size, dtype, hidden, lowrank, monkeypatch
+):
     compat.apply_mlx_vlm_qwen4_exp_compat_patch()
+    from mlx_vlm.models.qwen4_exp import hc_fused
     from mlx_vlm.models.qwen4_exp.hc_projection import hybrid_projection
     from mlx_vlm.models.qwen4_exp.language import (
         compile_hyper_connections,
         fuse_hyper_connection_projections,
     )
 
-    mx.random.seed(20260900 + bits)
-    module = _production_module(bits)
+    # Keep this bit-exact test on the hybrid path, below fused dispatch.
+    monkeypatch.setattr(hc_fused, "_DISABLED", True)
+    mx.random.seed(20260900 + bits + group_size)
+    module = _production_module(bits, group_size, dtype, hidden, lowrank)
     down = module.input_mix_weight_down
     injection = module.block_inject_weight
     down_id = id(down)
     injection_id = id(injection)
 
     for seed in range(4):
-        mx.random.seed(20261000 + 100 * bits + seed)
-        stream = mx.random.normal((1, 1, 10240)).astype(mx.bfloat16)
+        mx.random.seed(20261000 + 100 * bits + 10 * group_size + seed)
+        stream = mx.random.normal((1, 1, 4 * hidden)).astype(dtype)
         normed = module.hc_norm(stream)
         expected_down = down(normed)
         expected_injection = injection(normed)
         combined = hybrid_projection(normed, down, injection)
         assert combined is not None
         mx.eval(expected_down, expected_injection, combined)
-        assert mx.array_equal(expected_down, combined[..., :320]).item()
+        assert mx.array_equal(expected_down, combined[..., :lowrank]).item()
         assert mx.array_equal(
             expected_injection,
-            combined[..., 320:324],
+            combined[..., lowrank : lowrank + 4],
         ).item()
 
-    stream = mx.random.normal((1, 1, 10240)).astype(mx.bfloat16)
+    stream = mx.random.normal((1, 1, 4 * hidden)).astype(dtype)
     canonical = module._forward(stream)
     mx.eval(*canonical)
     assert fuse_hyper_connection_projections(module) == 1
@@ -115,9 +130,9 @@ def test_qwen4_exact_hybrid_raw_and_full_outputs_are_bit_exact(bits):
 @pytest.mark.skipif(not mx.metal.is_available(), reason="requires Metal")
 def test_qwen4_exact_hybrid_fallbacks_never_enter_native(monkeypatch):
     compat.apply_mlx_vlm_qwen4_exp_compat_patch()
-    from mlx_vlm.models.qwen4_exp import hc_projection
-    from mlx_vlm.models.qwen4_exp import language
+    from mlx_vlm.models.qwen4_exp import hc_fused, hc_projection, language
 
+    monkeypatch.setattr(hc_fused, "_DISABLED", True)
     mx.random.seed(20261100)
     module = _production_module(5)
     assert language.fuse_hyper_connection_projections(module) == 1
@@ -181,6 +196,20 @@ def test_qwen4_exact_hybrid_preparation_fails_closed_for_other_geometry():
         missing.block_inject_weight,
     )
     assert fuse_hyper_connection_projections(missing) == 0
+
+    other_group = _production_module(4)
+    for name, rows in (("input_mix_weight_down", 320), ("block_inject_weight", 4)):
+        projection = nn.QuantizedLinear(
+            10240, rows, bias=False, group_size=128, bits=4, mode="affine"
+        )
+        projection.scales = projection.scales.astype(mx.bfloat16)
+        projection.biases = projection.biases.astype(mx.bfloat16)
+        setattr(other_group, name, projection)
+    assert not compatible_projections(
+        other_group.input_mix_weight_down,
+        other_group.block_inject_weight,
+    )
+    assert fuse_hyper_connection_projections(other_group) == 0
 
     none_metadata = _production_module(5)
     none_metadata.block_inject_weight.biases = None

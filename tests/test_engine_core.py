@@ -14,20 +14,38 @@ Note: Uses pytest-asyncio for async tests.
 
 import asyncio
 import concurrent.futures
+import threading
+import time
+import weakref
+from collections import deque
+from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
+import mlx.core as mx
 import pytest
 
+import omlx.engine_core as engine_core
+from omlx.custom_kernels.quant_matmul import fast as quant_fast
 from omlx.engine_core import (
     AsyncEngineCore,
     EngineConfig,
     EngineCore,
     _raise_request_output_error,
 )
-from omlx.exceptions import PrefillMemoryAbortedError, PrefillMemoryExceededError
+from omlx.exceptions import (
+    PrefillMemoryAbortedError,
+    PrefillMemoryExceededError,
+    RequestAbortedError,
+)
 from omlx.output_collector import RequestOutputCollector
-from omlx.request import RequestOutput, SamplingParams
+from omlx.request import Request, RequestOutput, SamplingParams
 from omlx.scheduler import SchedulerConfig, SchedulerOutput
+
+
+@pytest.fixture(autouse=True)
+def _mock_explicit_gc(monkeypatch):
+    # These engines use mock models. Real reclamation is covered in test_engine_teardown.
+    monkeypatch.setattr("gc.collect", lambda: 0)
 
 
 class TestEngineConfig:
@@ -579,6 +597,35 @@ class TestEngineCoreAbortRequest:
                 await engine.stop()
                 engine.close()
 
+    @pytest.mark.asyncio
+    async def test_admin_abort_ends_stream_with_request_aborted_error(
+        self, mock_model, mock_tokenizer
+    ):
+        with patch("omlx.engine_core.get_registry") as mock_registry:
+            mock_registry.return_value.acquire.return_value = True
+
+            engine = EngineCore(model=mock_model, tokenizer=mock_tokenizer)
+
+            try:
+                await engine.start()
+                engine.scheduler.has_requests = lambda: False
+
+                request_id = await engine.add_request(prompt="Hello")
+                await engine.abort_request(
+                    request_id, reason="Stopped by admin", error_code="admin_abort"
+                )
+
+                outputs = []
+                with pytest.raises(RequestAbortedError, match="Stopped by admin"):
+                    async for output in engine.stream_outputs(request_id):
+                        outputs.append(output)
+                assert outputs[-1].finish_reason == "error"
+                assert outputs[-1].new_text == "\n\n[Error: Stopped by admin]"
+                assert request_id in engine.scheduler._pending_abort_ids
+            finally:
+                await engine.stop()
+                engine.close()
+
 
 class TestEngineCoreGetStats:
     """Tests for EngineCore.get_stats()."""
@@ -629,6 +676,38 @@ class TestEngineCoreGetStats:
 class TestEngineCoreClose:
     """Tests for EngineCore.close()."""
 
+    def test_close_releases_vlm_drafter_target_with_retained_scheduler(
+        self, mock_model, mock_tokenizer
+    ):
+        from omlx.speculative.vlm_mtp import VLMMTPDrafter
+
+        class Target:
+            def project(self, hidden):
+                return hidden
+
+        engine = EngineCore(model=mock_model, tokenizer=mock_tokenizer)
+        scheduler = engine.scheduler
+        target = Target()
+        target_ref = weakref.ref(target)
+        drafter = VLMMTPDrafter(
+            SimpleNamespace(_greedy_argmax_fn=target.project), "mtp", "/draft"
+        )
+        drafter_ref = weakref.ref(drafter)
+        scheduler.set_vlm_mtp_drafter(drafter)
+        del target, drafter
+
+        try:
+            scheduler.reset()
+            assert target_ref() is not None
+            assert drafter_ref() is not None
+            engine.close()
+            assert engine.scheduler is None
+            assert target_ref() is None
+            assert drafter_ref() is None
+        finally:
+            scheduler.set_vlm_mtp_drafter(None)
+            engine.close()
+
     def test_close_releases_model(self, mock_model, mock_tokenizer):
         """Test close() releases model ownership."""
         with patch("omlx.engine_core.get_registry") as mock_registry:
@@ -662,7 +741,9 @@ class TestEngineCoreClose:
             future = MagicMock()
             future.result.side_effect = concurrent.futures.TimeoutError
             executor = MagicMock()
-            executor.submit.return_value = future
+            executor.submit.side_effect = lambda fn, *args: (
+                future if getattr(fn, "__name__", "") == "shutdown" else MagicMock()
+            )
             engine._mlx_executor = executor
 
             with (
@@ -671,43 +752,8 @@ class TestEngineCoreClose:
             ):
                 engine.close()
 
-            future.result.assert_called_once_with(timeout=60.0)
-            assert "Engine teardown timed out after 60s" in fatal.call_args.args[0]
-
-    def test_close_fatal_exits_when_compile_cache_clear_times_out(
-        self, mock_model, mock_tokenizer
-    ):
-        """A stuck MLX compile-cache clear is also fatal."""
-        with patch("omlx.engine_core.get_registry") as mock_registry:
-            mock_registry.return_value.acquire.return_value = True
-
-            engine = EngineCore(model=mock_model, tokenizer=mock_tokenizer)
-            engine._mlx_executor.shutdown(wait=False)
-
-            ok_future = MagicMock()
-            ok_future.result.return_value = None
-            timeout_future = MagicMock()
-            timeout_future.result.side_effect = concurrent.futures.TimeoutError
-            executor = MagicMock()
-            executor.submit.side_effect = [
-                ok_future,
-                ok_future,
-                ok_future,
-                timeout_future,
-            ]
-            engine._mlx_executor = executor
-
-            with (
-                patch(
-                    "omlx.engine_core.compile_cache_clear_available", return_value=True
-                ),
-                patch("omlx.engine_core.fatal_exit", side_effect=SystemExit) as fatal,
-                pytest.raises(SystemExit),
-            ):
-                engine.close()
-
-            timeout_future.result.assert_called_once_with(timeout=60.0)
-            assert "MLX compile cache" in fatal.call_args.args[0]
+            assert 0 < future.result.call_args.kwargs["timeout"] <= 120.0
+            assert "while running shutdown" in fatal.call_args.args[0]
 
 
 class TestEngineCoreGetCacheStats:
@@ -828,6 +874,47 @@ class TestEngineCoreGenerateCancellation:
 
 class TestEngineCoreErrorPropagation:
     """Tests for error propagation from engine loop to requests."""
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "message, terminal",
+        [
+            ("kIOGPUCommandBufferCallbackErrorSubmissionsIgnored", True),
+            ("kIOGPUCommandBufferCallbackErrorTimeout", False),
+            ("Memory limit exceeded during prefill", False),
+        ],
+    )
+    async def test_engine_loop_gpu_error_policy(
+        self, mock_model, mock_tokenizer, message, terminal
+    ):
+        engine = EngineCore(model=mock_model, tokenizer=mock_tokenizer)
+        engine._running = True
+
+        def recover():
+            engine._running = False
+            return []
+
+        try:
+            with (
+                patch.object(engine.scheduler, "has_requests", return_value=True),
+                patch.object(engine, "_step_burst", side_effect=RuntimeError(message)),
+                patch.object(
+                    engine.scheduler, "fail_all_requests", side_effect=recover
+                ) as recovery,
+                patch("omlx.utils.fatal.fatal_exit", side_effect=SystemExit) as fatal,
+            ):
+                if terminal:
+                    with pytest.raises(SystemExit):
+                        await engine._engine_loop()
+                    fatal.assert_called_once()
+                    recovery.assert_not_called()
+                else:
+                    await engine._engine_loop()
+                    fatal.assert_not_called()
+                    recovery.assert_called_once()
+        finally:
+            engine._running = False
+            engine.close()
 
     @pytest.mark.asyncio
     async def test_error_output_propagates_to_collector(
@@ -1383,6 +1470,81 @@ class TestEngineCoreAbortAllRequests:
 class TestGlobalMLXExecutor:
     """Tests for the global MLX executor singleton (issue #85)."""
 
+    def test_shutdown_reclaims_on_worker_before_executor_exit(self):
+        import omlx.engine_core as engine_core
+
+        executor = MagicMock()
+        future = MagicMock()
+        executor.submit.return_value = future
+
+        with patch.object(engine_core, "_global_mlx_executor", executor):
+            engine_core.shutdown_mlx_executor()
+            assert engine_core._global_mlx_executor is None
+
+        executor.submit.assert_called_once_with(
+            engine_core._final_global_mlx_thread_reclaim
+        )
+        future.result.assert_called_once_with(timeout=60.0)
+        executor.shutdown.assert_called_once_with(wait=False)
+
+    def test_teardown_reclaim_survives_pending_command_buffer_errors(self):
+        """A victim engine's stored GPU errors must not fail its unload."""
+        error = RuntimeError(
+            "[METAL] Command buffer execution failed: Discarded (victim of GPU "
+            "error/recovery) (00000005:kIOGPUCommandBufferCallbackErrorInnocentVictim)."
+        )
+        with (
+            patch.object(
+                engine_core, "_sync_and_clear_cache", side_effect=[error, error, None]
+            ) as sync,
+            patch.object(engine_core, "clear_thread_streams"),
+        ):
+            engine_core._final_engine_thread_reclaim("stream")
+        assert sync.call_count == 3
+
+        with (
+            patch.object(
+                engine_core,
+                "_sync_and_clear_cache",
+                side_effect=RuntimeError("[metal::malloc] out of memory"),
+            ),
+            pytest.raises(RuntimeError, match="malloc"),
+        ):
+            engine_core._final_engine_thread_reclaim("stream")
+
+    def test_close_drains_pending_gpu_error_before_scheduler_teardown(
+        self, mock_model, mock_tokenizer
+    ):
+        """Scheduler teardown must not stop on an error a GPU reset left behind."""
+        pending = [
+            RuntimeError(
+                "[METAL] Command buffer execution failed: Discarded (victim of "
+                "GPU error/recovery)"
+            )
+        ]
+        real_synchronize = mx.synchronize
+
+        def synchronize(*args):
+            if pending:
+                raise pending.pop()
+            return real_synchronize(*args)
+
+        def shutdown():
+            mx.synchronize()
+
+        with (
+            patch("omlx.engine_core.get_registry") as mock_registry,
+            patch.object(mx, "synchronize", side_effect=synchronize),
+            patch.object(engine_core, "fatal_exit", side_effect=SystemExit) as fatal,
+        ):
+            mock_registry.return_value.acquire.return_value = True
+            engine = EngineCore(model=mock_model, tokenizer=mock_tokenizer)
+            engine.scheduler.shutdown = shutdown
+            engine.close()
+
+        fatal.assert_not_called()
+        assert engine._closed
+
     def test_get_mlx_executor_returns_singleton(self):
         """get_mlx_executor() must always return the same executor instance."""
         from omlx.engine_core import get_mlx_executor
@@ -1404,6 +1566,64 @@ class TestGlobalMLXExecutor:
             finally:
                 engine1.close()
                 engine2.close()
+
+    @pytest.mark.skipif(
+        not quant_fast.has_symbol("share_command_queue"),
+        reason="native quant_matmul extension not built",
+    )
+    def test_engine_streams_share_one_metal_queue(self, mock_model, mock_tokenizer):
+        """Engines keep their own threads but submit on one queue (#4224).
+
+        The thread's default stream keeps its own queue: a default-stream
+        producer feeding the engine stream in one eval would deadlock on a
+        single in-order queue.
+        """
+
+        def step(stream):
+            produced = mx.arange(1 << 16, dtype=mx.float32) * 2
+            with mx.stream(stream):
+                total = (produced + 1).sum()
+            mx.eval(total)
+            return quant_fast.share_command_queue(stream), total.item()
+
+        with patch("omlx.engine_core.get_registry") as mock_registry:
+            mock_registry.return_value.acquire.return_value = True
+            engines = [
+                EngineCore(model=mock_model, tokenizer=mock_tokenizer)
+                for _ in range(2)
+            ]
+            try:
+                results = [
+                    e._mlx_executor.submit(step, e._mlx_stream).result(timeout=30)
+                    for e in engines
+                ]
+            finally:
+                for e in engines:
+                    e.close()
+
+        assert results[0][0] == results[1][0]
+        assert [total for _, total in results] == [float(1 << 32)] * 2
+
+    def test_warns_once_when_engines_keep_own_queues(
+        self, mock_model, mock_tokenizer, caplog
+    ):
+        """Without the native extension, a second live engine logs one warning."""
+        with (
+            patch("omlx.engine_core.get_registry") as mock_registry,
+            patch.object(engine_core, "share_command_queue", return_value=None),
+            patch.object(engine_core, "_warned_own_queues", False),
+            caplog.at_level("WARNING", logger="omlx.engine_core"),
+        ):
+            mock_registry.return_value.acquire.return_value = True
+            engines = [
+                EngineCore(model=mock_model, tokenizer=mock_tokenizer)
+                for _ in range(3)
+            ]
+            for e in engines:
+                e.close()
+
+        warnings = [r for r in caplog.records if "#4224" in r.getMessage()]
+        assert len(warnings) == 1
 
     @pytest.mark.asyncio
     async def test_shared_executor_serializes_concurrent_tasks(self):
@@ -1528,6 +1748,41 @@ class TestGlobalMLXExecutor:
             f"Per-engine executors should allow parallel step() calls."
         )
 
+    @pytest.mark.asyncio
+    async def test_two_hop_admission_lands_before_next_prefill_chunk(
+        self, mock_model, mock_tokenizer
+    ):
+        """VLM prompt prep queued behind a chunk gets its add in before the next one."""
+        started = threading.Event()
+        chunks = 0
+        added_after: list[int] = []
+
+        def chunk_step():
+            nonlocal chunks
+            started.set()
+            time.sleep(0.1)
+            chunks += 1
+            return SchedulerOutput(has_work=True, ran_prefill_chunk=True)
+
+        with patch("omlx.engine_core.get_registry") as mock_registry:
+            mock_registry.return_value.acquire.return_value = True
+            engine = EngineCore(model=mock_model, tokenizer=mock_tokenizer)
+            engine.scheduler.step = chunk_step
+            engine.scheduler.has_requests = lambda: True
+            engine.scheduler.add_request = lambda request: added_after.append(chunks)
+            try:
+                await engine.start()
+                while not started.is_set():
+                    await asyncio.sleep(0.005)
+                loop = asyncio.get_running_loop()
+                await loop.run_in_executor(engine._mlx_executor, lambda: None)
+                await engine.add_request("hello")
+            finally:
+                await engine.stop()
+                engine.close()
+
+        assert added_after == [1]
+
 
 class TestEngineCoreCloseReleasesSSDManager:
     """close() must release the SSD cache manager even if shutdown() fails.
@@ -1551,23 +1806,20 @@ class TestEngineCoreCloseReleasesSSDManager:
             manager.close.assert_called_once()
             assert scheduler.paged_ssd_cache_manager is None
 
-    def test_manager_closed_when_executor_fallback_raises(
+    def test_executor_rejection_does_not_run_mlx_teardown_on_caller(
         self, mock_model, mock_tokenizer
     ):
-        with patch("omlx.engine_core.get_registry") as mock_registry:
-            mock_registry.return_value.acquire.return_value = True
-            engine = EngineCore(model=mock_model, tokenizer=mock_tokenizer)
-
-            scheduler = engine.scheduler
-            manager = MagicMock()
-            scheduler.paged_ssd_cache_manager = manager
-            scheduler.shutdown = MagicMock(side_effect=ValueError("boom"))
-            engine._mlx_executor.shutdown(wait=True)
-
-            engine.close()  # must not raise
-
-            manager.close.assert_called_once()
-            assert scheduler.paged_ssd_cache_manager is None
+        engine = EngineCore(model=mock_model, tokenizer=mock_tokenizer)
+        scheduler = engine.scheduler
+        scheduler.shutdown = MagicMock()
+        engine._mlx_executor.shutdown(wait=True)
+        with (
+            patch("omlx.engine_core.fatal_exit", side_effect=SystemExit),
+            pytest.raises(SystemExit),
+        ):
+            engine.close()
+        scheduler.shutdown.assert_not_called()
+        assert not engine._closed
 
     def test_manager_closed_on_normal_close(self, mock_model, mock_tokenizer):
         with patch("omlx.engine_core.get_registry") as mock_registry:
@@ -1632,6 +1884,214 @@ class TestStepBurst:
         finally:
             engine.close()
 
+    @pytest.mark.parametrize("first_tokens", [[11], [11, 12, 13]])
+    def test_first_generated_chunk_ends_burst(
+        self, mock_model, mock_tokenizer, first_tokens
+    ):
+        """Release ordinary and multi-token first chunks before further decode."""
+        engine = self._make_engine(mock_model, mock_tokenizer, max_steps=4)
+        first = SchedulerOutput(
+            has_work=True,
+            outputs=[
+                RequestOutput(
+                    request_id="a",
+                    new_token_ids=first_tokens,
+                    completion_tokens=len(first_tokens),
+                )
+            ],
+        )
+        later = SchedulerOutput(
+            has_work=True,
+            outputs=[
+                RequestOutput(
+                    request_id="a",
+                    new_token_ids=[14],
+                    completion_tokens=len(first_tokens) + 1,
+                )
+            ],
+        )
+        try:
+            engine.scheduler.step = MagicMock(side_effect=[first, later, later, later])
+            engine.scheduler.has_requests = MagicMock(return_value=True)
+
+            assert engine._step_burst() == [first]
+            assert engine.scheduler.step.call_count == 1
+        finally:
+            engine.close()
+
+    def test_prefill_without_tokens_can_continue_to_first_chunk(
+        self, mock_model, mock_tokenizer
+    ):
+        """Prefill-only steps must not count as the first generated chunk."""
+        engine = self._make_engine(mock_model, mock_tokenizer, max_steps=4)
+        prefill = SchedulerOutput(has_work=True)
+        first = SchedulerOutput(
+            has_work=True,
+            outputs=[
+                RequestOutput(request_id="a", new_token_ids=[11], completion_tokens=1)
+            ],
+        )
+        try:
+            engine.scheduler.step = MagicMock(
+                side_effect=[
+                    prefill,
+                    first,
+                    SchedulerOutput(has_work=True),
+                    SchedulerOutput(has_work=True),
+                ]
+            )
+            engine.scheduler.has_requests = MagicMock(return_value=True)
+
+            assert engine._step_burst() == [prefill, first]
+            assert engine.scheduler.step.call_count == 2
+        finally:
+            engine.close()
+
+    def test_new_request_first_chunk_preserves_other_outputs(
+        self, mock_model, mock_tokenizer
+    ):
+        """A late joiner ends the burst without dropping the existing row."""
+        engine = self._make_engine(mock_model, mock_tokenizer, max_steps=4)
+        steps = [
+            SchedulerOutput(
+                has_work=True,
+                outputs=[
+                    RequestOutput(
+                        request_id="a", new_token_ids=[count], completion_tokens=count
+                    )
+                ],
+            )
+            for count in (9, 10, 11)
+        ]
+        steps[1].outputs.append(
+            RequestOutput(request_id="b", new_token_ids=[21], completion_tokens=1)
+        )
+        steps[2].outputs.append(
+            RequestOutput(request_id="b", new_token_ids=[22], completion_tokens=2)
+        )
+        try:
+            engine.scheduler.running = {
+                "a": Request("a", "p", SamplingParams(), first_text_released=True),
+                "b": Request("b", "p", SamplingParams()),
+            }
+            engine.scheduler.step = MagicMock(side_effect=steps + [steps[-1]])
+            engine.scheduler.has_requests = MagicMock(return_value=True)
+
+            assert engine._step_burst() == steps[:2]
+            assert engine.scheduler.step.call_count == 2
+            engine.scheduler.has_requests.return_value = False
+            assert engine._step_burst() == steps[2:]
+        finally:
+            engine.close()
+
+    @pytest.mark.parametrize(
+        ("texts", "expected_bursts"),
+        [
+            # Visible token 0: one release, then normal bursting.
+            (["Hi", " a", " b", " c", " d", " e"], [1, 4, 1]),
+            # Reasoning openers show nothing, so the burst keeps ending until
+            # the first visible text has been released too.
+            (["<think>", "\n", "The", " a", " b", " c"], [1, 1, 1, 3]),
+            (["<|channel|>", "", "ok", " a", " b", " c"], [1, 1, 1, 3]),
+            # Tags and whitespace only: the cap restores bursting.
+            (["<think>"] + ["\n"] * 23, [1] * 16 + [4, 4]),
+        ],
+        ids=["visible_first", "think_opener", "channel_opener", "blank_capped"],
+    )
+    def test_burst_ends_until_first_visible_text(
+        self, mock_model, mock_tokenizer, texts, expected_bursts
+    ):
+        """Each chunk up to a request's first visible text ends the burst."""
+        engine = self._make_engine(mock_model, mock_tokenizer, max_steps=4)
+        steps = [
+            SchedulerOutput(
+                has_work=True,
+                outputs=[
+                    RequestOutput(
+                        request_id="a",
+                        new_token_ids=[index],
+                        new_text=text,
+                        completion_tokens=index + 1,
+                    )
+                ],
+            )
+            for index, text in enumerate(texts)
+        ]
+        try:
+            engine.scheduler.running = {"a": Request("a", "p", SamplingParams())}
+            engine.scheduler.step = MagicMock(side_effect=list(steps))
+            engine.scheduler.has_requests = lambda: (
+                engine.scheduler.step.call_count < len(steps)
+            )
+            bursts = []
+            while engine.scheduler.step.call_count < len(steps):
+                bursts.append(len(engine._step_burst()))
+            assert bursts == expected_bursts
+        finally:
+            engine.close()
+
+    def test_empty_token_output_does_not_end_burst(self, mock_model, mock_tokenizer):
+        """A terminal/control output with zero tokens is not a first chunk."""
+        engine = self._make_engine(mock_model, mock_tokenizer, max_steps=4)
+        try:
+            engine.scheduler.step = MagicMock(
+                return_value=SchedulerOutput(
+                    has_work=True,
+                    outputs=[RequestOutput(request_id="a", finished=True)],
+                )
+            )
+            engine.scheduler.has_requests = MagicMock(return_value=True)
+
+            assert len(engine._step_burst()) == 4
+            assert engine.scheduler.step.call_count == 4
+        finally:
+            engine.close()
+
+    @pytest.mark.asyncio
+    async def test_first_chunk_reaches_collector_before_next_decode(
+        self, mock_model, mock_tokenizer
+    ):
+        """Exercise the executor/event-loop boundary, not just burst contents."""
+        engine = self._make_engine(mock_model, mock_tokenizer, max_steps=4)
+        collector = RequestOutputCollector()
+        engine._output_collectors["a"] = collector
+        finished = engine._finished_events["a"] = asyncio.Event()
+        first = RequestOutput(
+            request_id="a", new_token_ids=[11], new_text="one", completion_tokens=1
+        )
+        last = RequestOutput(
+            request_id="a",
+            new_token_ids=[12],
+            new_text=" two",
+            completion_tokens=2,
+            finished=True,
+            finish_reason="length",
+        )
+        steps = [first, last]
+        first_delivered_before_next_step = []
+
+        def step():
+            output = steps.pop(0)
+            if output is last:
+                first_delivered_before_next_step.append(collector.output is first)
+            return SchedulerOutput(has_work=True, outputs=[output])
+
+        try:
+            engine.scheduler.step = MagicMock(side_effect=step)
+            engine.scheduler.has_requests = lambda: bool(steps)
+            await engine.start()
+            await asyncio.wait_for(finished.wait(), timeout=2.0)
+
+            assert first_delivered_before_next_step == [True]
+            combined = collector.get_nowait()
+            assert combined.new_token_ids == [11, 12]
+            assert combined.new_text == "one two"
+            assert combined.finished
+            assert engine.scheduler.step.call_count == 2
+        finally:
+            await engine.stop()
+            engine.close()
+
     def test_breaks_when_no_requests(self, mock_model, mock_tokenizer):
         """Burst stops once the scheduler runs dry (e.g. only request finished)."""
         engine = self._make_engine(mock_model, mock_tokenizer, max_steps=4)
@@ -1684,15 +2144,77 @@ class TestStepBurst:
         """Elapsed budget ends the burst (also caps slow prefill-chunk steps)."""
         engine = self._make_engine(mock_model, mock_tokenizer, max_steps=8, budget=0.05)
         try:
-            engine.scheduler.step = MagicMock(
-                return_value=SchedulerOutput(has_work=True)
+            # deadline = 100.01 + 0.05: steps end at 100.01, 100.04, 100.07.
+            outs = self._run_timed_burst(engine, [0.01] + [0.03] * 7)
+            assert len(outs) == 3
+            assert engine.scheduler.step.call_count == 3
+        finally:
+            engine.close()
+
+    def _run_timed_burst(
+        self, engine, durations, outputs=None, chunk_steps=(), prefilling=False
+    ):
+        """Run one burst where step i takes durations[i] seconds."""
+        clock = [100.0]
+        calls = iter(range(len(durations)))
+
+        def step():
+            index = next(calls)
+            clock[0] += durations[index]
+            if outputs and outputs[index] is not None:
+                return outputs[index]
+            output = SchedulerOutput(has_work=True)
+            output.ran_prefill_chunk = index in chunk_steps
+            return output
+
+        engine.scheduler.step = MagicMock(side_effect=step)
+        engine.scheduler.has_requests = MagicMock(return_value=True)
+        engine.scheduler.prefilling = deque([object()] if prefilling else [])
+        with patch("omlx.engine_core.time.monotonic", side_effect=lambda: clock[0]):
+            return engine._step_burst()
+
+    @pytest.mark.parametrize(
+        ("durations", "chunk_steps", "expected_steps"),
+        [
+            ([3.0, 3.0, 3.0], {0, 1, 2}, 1),
+            ([0.12, 0.12, 0.12, 0.12], (), 2),
+            ([0.05, 0.05, 0.05, 0.05], {0, 1, 2, 3}, 3),
+        ],
+        ids=["slow_chunk", "slow_decode", "fast_chunks"],
+    )
+    def test_prefill_chunk_over_budget_ends_burst(
+        self, mock_model, mock_tokenizer, durations, chunk_steps, expected_steps
+    ):
+        """Only a chunk that alone spends the budget ends the burst (#5148)."""
+        engine = self._make_engine(mock_model, mock_tokenizer, max_steps=4, budget=0.1)
+        try:
+            outs = self._run_timed_burst(
+                engine, durations, chunk_steps=chunk_steps, prefilling=True
             )
-            engine.scheduler.has_requests = MagicMock(return_value=True)
-            # deadline = monotonic()(=100.0) + 0.05; next check (=200.0) exceeds it.
-            with patch("omlx.engine_core.time.monotonic", side_effect=[100.0, 200.0]):
-                outs = engine._step_burst()
-            assert len(outs) == 1
-            assert engine.scheduler.step.call_count == 1
+            assert len(outs) == expected_steps
+        finally:
+            engine.close()
+
+    @pytest.mark.parametrize(
+        ("prefilling", "expected_steps"),
+        [(True, 1), (False, 4)],
+        ids=["prefill_in_flight", "no_prefill"],
+    )
+    def test_finished_request_ends_burst_while_prefilling(
+        self, mock_model, mock_tokenizer, prefilling, expected_steps
+    ):
+        engine = self._make_engine(mock_model, mock_tokenizer, max_steps=4, budget=0.1)
+        finished = SchedulerOutput(
+            has_work=True,
+            outputs=[RequestOutput(request_id="a", finished=True)],
+            finished_request_ids={"a"},
+        )
+        try:
+            outs = self._run_timed_burst(
+                engine, [0.01] * 4, [finished, None, None, None], prefilling=prefilling
+            )
+            assert outs[0] is finished
+            assert len(outs) == expected_steps
         finally:
             engine.close()
 

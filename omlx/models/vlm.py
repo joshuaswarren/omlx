@@ -24,8 +24,69 @@ from typing import Any, Dict, List, Optional
 
 import mlx.core as mx
 import mlx.nn as nn
+import numpy as np
+from mlx_vlm.models.cache import RotatingKVCache
+
+from ..model_settings import QWEN4_EXP_MODEL_TYPES, is_qwen4_exp_model_type
 
 logger = logging.getLogger(__name__)
+
+
+# Cached tokens below which decode/verify rows keep rank-three positions (the
+# masked QSA path): _GATHERED_STEP_MIN_CONTEXT, the M5 Max crossover for the
+# gathered arms (~12k serial, higher for MTP) -- unless Qwen4's fused attention
+# rows run on this GPU: the masked path is then faster at every context (M5
+# Ultra, 16K-128K) and bit-identical to the unfused MLX ops, so steps never
+# switch.
+_GATHERED_STEP_MIN_CONTEXT = 32768
+
+
+def _step_text_positions_min_context() -> float:
+    """Cached tokens from which a text-proven Qwen4 step takes rank-two
+    positions (the gathered QSA arms); infinite while fused attention rows run."""
+    try:
+        from mlx_vlm.models.qwen4_exp import attn_fused
+    except ImportError:
+        return _GATHERED_STEP_MIN_CONTEXT
+    return float("inf") if attn_fused.rows_available() else _GATHERED_STEP_MIN_CONTEXT
+
+
+class PrefillReadyRotatingKVCache(RotatingKVCache):
+    """Preserve short restored buffers while using the VLM cache API."""
+
+    def size(self):
+        if self.keys is None:
+            return 0
+        return min(super().size(), self.keys.shape[2])
+
+
+def restore_bonsai_quantized_modules(model: nn.Module) -> int:
+    """Rebind mlx-vlm 1-bit modules to the stock MLX quantized modules."""
+    from mlx_vlm.quantization.one_bit import OneBitEmbedding, OneBitLinear
+
+    restored = 0
+    replacements = {
+        OneBitLinear: nn.QuantizedLinear,
+        OneBitEmbedding: nn.QuantizedEmbedding,
+    }
+    for _, module in model.named_modules():
+        replacement = replacements.get(type(module))
+        if replacement is not None:
+            # Both classes store the same packed tensors and quantization fields.
+            # Rebinding preserves loaded weights, frozen parameters, and aliases.
+            module.__class__ = replacement
+            restored += 1
+    return restored
+
+
+# Language models whose forward accepts ``skip_logits`` for cache-only prefill.
+_SKIP_LOGITS_MODEL_TYPES = (
+    frozenset({"hy_v4_vl", "hy_v4_flash", "ernie5_5_moe"}) | QWEN4_EXP_MODEL_TYPES
+)
+
+# M-RoPE language models whose layer caches are CacheLists (the position offset
+# lives on the first child) and whose rope parameters nest per attention kind.
+_HY_V4_MODEL_TYPES = frozenset({"hy_v4_vl", "hy_v4_flash"})
 
 
 class VLMModelAdapter(nn.Module):
@@ -55,6 +116,7 @@ class VLMModelAdapter(nn.Module):
         self._language_model = vlm_model.language_model
         self._uses_minimax_m3_positions = self._detect_minimax_m3(vlm_model)
         self._uses_mrope = self._detect_mrope(vlm_model)
+        self._offsets_in_cache_lists = self.model_type in _HY_V4_MODEL_TYPES
 
         # Pending vision embeddings state (set before prefill, cleared after)
         self._pending_embeds: Optional[mx.array] = None
@@ -67,16 +129,50 @@ class VLMModelAdapter(nn.Module):
         # from this dict + current batch UIDs before each step.
         self._uid_rope_deltas: Dict[int, float] = {}
         self._batch_rope_deltas: Optional[mx.array] = None
+        # External/chunked text prefill owns a stronger position-shape proof
+        # than the generic decode binder: the scheduler has already excluded
+        # media embeddings and is advancing one request's scalar cache. Qwen4
+        # uses that proof to keep its position ids rank two, which is exactly
+        # equivalent to three broadcast-identical mRoPE planes and preserves
+        # the qualified gathered-QSA path. Generic/media/batched binds reset
+        # the proof and retain the ordinary rank-three fail-closed path.
+        self._qwen4_text_prefill_positions = False
+        # UIDs whose prefill the scheduler proved text-only; their batch-one
+        # decode/verify steps may reuse the rank-two position proof.
+        self._uid_text_positions: set = set()
+        # Step-scoped proof (see set_step_rope_deltas): covers every adapter
+        # call of the bound step and is cleared by the next bind.
+        self._qwen4_step_text_positions = False
+        # Full prompt ids for the next prefill call (see bind_prefill_prompt_ids).
+        self._prefill_prompt_ids: Optional[List[int]] = None
 
     def release_resources(self) -> None:
         """Drop references to VLM-owned MLX arrays before engine teardown reclaim."""
+        if self._vlm_model is not None:
+            try:
+                from ..patches.qwen35_ane_prefill import release_qwen35_ane_prefill
+
+                # EngineCore calls this hook after draining its worker.
+                released, programs = release_qwen35_ane_prefill(self._vlm_model)
+                if released:
+                    logger.info(
+                        "Released %d ANE prefill module state(s) (%d program(s)) "
+                        "on VLM engine close",
+                        released,
+                        programs,
+                    )
+            except Exception:
+                logger.warning("ANE prefill state release failed", exc_info=True)
         close = getattr(self._vlm_model, "close", None)
         if callable(close):
             close()
         self._pending_embeds = None
         self._pending_kwargs = {}
         self._uid_rope_deltas.clear()
+        self._uid_text_positions.clear()
         self._batch_rope_deltas = None
+        self._qwen4_text_prefill_positions = False
+        self._qwen4_step_text_positions = False
         self._language_model = None
         self._vlm_model = None
 
@@ -149,9 +245,14 @@ class VLMModelAdapter(nn.Module):
         return "vlm"
 
     @property
+    def affine8_kv_attention(self) -> bool:
+        """Whether the language model's attention reads dense or affine8 caches only."""
+        return getattr(self._language_model, "affine8_kv_attention", False) is True
+
+    @property
     def supports_skip_lm_head(self) -> bool:
         """Whether the wrapped official language model has a cache-only pass."""
-        return self.model_type == "qwen4_exp"
+        return self.model_type in _SKIP_LOGITS_MODEL_TYPES
 
     @property
     def config(self):
@@ -177,6 +278,76 @@ class VLMModelAdapter(nn.Module):
             return self._language_model.make_cache()
         from mlx_lm.models.cache import KVCache
         return [KVCache() for _ in range(len(self.layers))]
+
+    def restore_cache(self, caches):
+        """Bind the stable SSD tensor format to the active model's cache classes."""
+        from mlx_lm.models import cache as lm_cache
+        from mlx_vlm.models.cache import PoolingCache
+
+        from ..cache._rotating_subclass import (
+            PrefillReadyRotatingKVCache as LMRestoredRotatingKVCache,
+        )
+
+        def restore(source, target):
+            if hasattr(source, "_inner"):
+                source = source._inner
+            children = getattr(target, "caches", None)
+            if children is not None:
+                return type(target)(
+                    *(
+                        restore(old, new)
+                        for old, new in zip(source.caches, children, strict=True)
+                    )
+                )
+            restored_rotating = (
+                type(source) is LMRestoredRotatingKVCache
+                and type(target) is RotatingKVCache
+            )
+            if restored_rotating:
+                target = PrefillReadyRotatingKVCache(source.max_size, source.keep)
+            if not restored_rotating and (
+                type(source) is type(target)
+                or type(source).__name__ != type(target).__name__
+            ):
+                return source
+            if type(source) is lm_cache.ArraysCache:
+                target.cache = list(source.cache)
+                target.left_padding = source.left_padding
+                target.lengths = source.lengths
+            elif type(source) in (
+                lm_cache.KVCache,
+                lm_cache.RotatingKVCache,
+                lm_cache.ChunkedKVCache,
+                LMRestoredRotatingKVCache,
+            ):
+                target.keys, target.values = source.keys, source.values
+                target.offset = source.offset
+                if isinstance(source, lm_cache.RotatingKVCache):
+                    target.keep, target.max_size = source.keep, source.max_size
+                    target._idx = source._idx
+                elif type(source) is lm_cache.ChunkedKVCache:
+                    target.chunk_size = source.chunk_size
+                    target.start_position = source.start_position
+            elif type(target) is PoolingCache:
+                state = source.state
+                if len(state) == 5:
+                    # SSD reconstruction uses the oMLX text cache layout.
+                    if any(value is not None for value in state[3:]):
+                        raise ValueError(
+                            "Cannot restore text pooling overlap into VLM cache"
+                        )
+                    state = state[:3]
+                target.meta_state = source.meta_state
+                target.state = state
+            else:
+                target.meta_state = source.meta_state
+                target.state = source.state
+            return target
+
+        return [
+            restore(old, new)
+            for old, new in zip(caches, self.make_cache(), strict=True)
+        ]
 
     def set_pending_embeddings(
         self,
@@ -227,6 +398,8 @@ class VLMModelAdapter(nn.Module):
         config = getattr(vlm_model, "config", None)
         if config is None:
             return False
+        if getattr(config, "model_type", None) in _HY_V4_MODEL_TYPES:
+            return True
         text_config = getattr(config, "text_config", None)
         if text_config is None:
             return False
@@ -236,6 +409,11 @@ class VLMModelAdapter(nn.Module):
         if isinstance(rope_cfg, dict):
             return "mrope_section" in rope_cfg
         return False
+
+    def _offset_owner(self, cache: Any) -> Any:
+        """The cache object whose ``offset`` gives the row positions."""
+        children = getattr(cache, "caches", None)
+        return children[0] if self._offsets_in_cache_lists and children else cache
 
     def clear_vlm_position_state(self) -> None:
         """Clear stale mRoPE position state from previous VLM requests.
@@ -253,6 +431,8 @@ class VLMModelAdapter(nn.Module):
         self._language_model._position_ids = None
         self._language_model._rope_deltas = None
         self._batch_rope_deltas = None
+        self._qwen4_text_prefill_positions = False
+        self._qwen4_step_text_positions = False
 
     def register_rope_delta(self, uid: int, delta: float) -> None:
         """Register rope_delta for a UID after VLM prefill."""
@@ -261,6 +441,21 @@ class VLMModelAdapter(nn.Module):
     def unregister_rope_delta(self, uid: int) -> None:
         """Remove rope_delta for a finished/aborted UID."""
         self._uid_rope_deltas.pop(uid, None)
+        self._uid_text_positions.discard(uid)
+
+    def mark_text_positions(self, uid: int) -> None:
+        """Record the scheduler's text-only proof for ``uid`` (see set_step_rope_deltas)."""
+        self._uid_text_positions.add(uid)
+
+    def set_step_rope_deltas(self, deltas: mx.array, uids) -> None:
+        """Bind rope deltas for one decode/verify step; a text-proven batch-one
+        request keeps Qwen4's rank-two positions, others stay rank-three."""
+        self._batch_rope_deltas = deltas
+        uids = list(uids) if uids is not None else []
+        self._qwen4_text_prefill_positions = False
+        self._qwen4_step_text_positions = bool(
+            len(uids) == 1 and uids[0] in self._uid_text_positions
+        )
 
     def set_batch_rope_deltas(self, deltas: mx.array) -> None:
         """Set per-request rope_deltas for the current decode batch.
@@ -269,6 +464,20 @@ class VLMModelAdapter(nn.Module):
         an array of rope_deltas aligned to the batch slot order.
         """
         self._batch_rope_deltas = deltas
+        self._qwen4_text_prefill_positions = False
+        self._qwen4_step_text_positions = False
+
+    def set_text_prefill_rope_delta(self, delta: float) -> None:
+        """Bind one scheduler-proven text row for an imminent prefill call.
+
+        This seam is intentionally separate from ``set_batch_rope_deltas``.
+        Only the scheduler's external/chunked non-media prefill paths may call
+        it. A later generic decode, media, or batched bind clears the proof.
+        """
+
+        self._batch_rope_deltas = mx.array([delta])
+        self._qwen4_text_prefill_positions = True
+        self._qwen4_step_text_positions = False
 
     def _batch_rope_deltas_for_size(self, batch_size: int) -> Optional[mx.array]:
         """Return rope deltas aligned to the current model input batch size."""
@@ -300,7 +509,12 @@ class VLMModelAdapter(nn.Module):
         return mx.concatenate([deltas, pad], axis=0)
 
     def _position_ids_from_starts(
-        self, starts: mx.array, batch_size: int, seq_len: int
+        self,
+        starts: mx.array,
+        batch_size: int,
+        seq_len: int,
+        *,
+        qwen4_text_prefill_positions: bool = False,
     ) -> mx.array:
         """Build model-specific decode position_ids from per-row start offsets.
 
@@ -319,6 +533,18 @@ class VLMModelAdapter(nn.Module):
         seq_positions = starts[:, None] + steps[None, :]
         if self._uses_minimax_m3_positions:
             return seq_positions
+        if (
+            is_qwen4_exp_model_type(self.model_type)
+            and qwen4_text_prefill_positions
+            and batch_size == 1
+        ):
+            # Qwen4's gathered-QSA qualification accepts canonical B1 text
+            # positions as (1, T), never general multimodal (3, B, T) mRoPE.
+            # The generic form constructed below is a broadcast of this exact
+            # row across all three planes, so avoiding that broadcast changes
+            # neither rotary values nor logits; it only preserves the proven
+            # text-only fast-path contract.
+            return seq_positions
         return mx.broadcast_to(seq_positions[None, :, :], (3, batch_size, seq_len))
 
     def get_last_rope_deltas(self) -> float:
@@ -330,6 +556,8 @@ class VLMModelAdapter(nn.Module):
         rd = getattr(self._language_model, "_rope_deltas", None)
         if rd is None:
             return 0.0
+        if isinstance(rd, mx.array):
+            return float(rd.reshape(-1)[0].item())
         if hasattr(rd, "item"):
             return float(rd.item())
         return float(rd)
@@ -338,6 +566,74 @@ class VLMModelAdapter(nn.Module):
     def has_pending_embeddings(self) -> bool:
         """Check if there are pending embeddings for prefill."""
         return self._pending_embeds is not None
+
+    def minimum_prefill_prefix(self, tokens: list[int]) -> int:
+        """Return the prefix that must run together before reusable boundaries."""
+        if self.model_type != "deepseek_v4":
+            return 0
+        config = self._language_model.config
+        if not config.vision_n_layers:
+            return 0
+        return next(
+            (
+                i + 1
+                for i in range(len(tokens) - 1, -1, -1)
+                if tokens[i] >= config.vocab_size
+            ),
+            0,
+        )
+
+    def prefetch_ple(self, next_ids: mx.array, current_ids: mx.array) -> None:
+        """Forward the prompt loop's next-chunk notice to a language model that gathers ahead."""
+        hook = getattr(self._language_model, "prefetch_ple", None)
+        if hook is not None:
+            hook(next_ids, current_ids)
+
+    def prefetch_engram(self, next_ids: mx.array, current_ids: mx.array, cache=None) -> None:
+        """Forward the next-chunk Engram notice to DeepSeek V4.1."""
+        hook = getattr(self._language_model, "prefetch_engram", None)
+        if hook is not None:
+            hook(next_ids, current_ids, cache=cache)
+
+    def ple_gathers_ahead(self) -> bool:
+        """Whether the language model gathers PLE rows one prefill chunk ahead."""
+        probe = getattr(self._language_model, "ple_gathers_ahead", None)
+        return bool(probe()) if probe is not None else False
+
+    def bind_prefill_prompt_ids(self, prompt_ids: Optional[List[int]]) -> None:
+        """Bind the full prompt ids of the request whose prefill call runs next.
+
+        Unlimited-OCR fixes its R-SWA or DASH prompt boundary from
+        ``language_model._prompt_ids`` at cache offset 0. Its
+        ``get_input_embeddings`` stores them on the shared language model, so a
+        request encoded later can replace them before this request's first chunk.
+        """
+        self._prefill_prompt_ids = prompt_ids
+
+    def _set_language_prompt_ids(self, cache: Optional[List[Any]]) -> None:
+        prompt_ids = self._prefill_prompt_ids
+        self._prefill_prompt_ids = None
+        if not hasattr(self._language_model, "_prompt_ids"):
+            return
+        # Only the first prefill chunk sets the boundary. Every other call
+        # clears ids stored by another request's get_input_embeddings.
+        offset = getattr(cache[0], "offset", None) if cache else None
+        first_chunk = isinstance(offset, int) and offset == 0
+        # A numpy array, like upstream: nn.Module keeps lists as child items.
+        self._language_model._prompt_ids = (
+            np.asarray(prompt_ids) if first_chunk and prompt_ids is not None else None
+        )
+
+    def _omlx_prefill(self, input_ids, cache=None, next_prefill_tokens=0, **kwargs):
+        """Forward the scheduler's cache-only contract to DeepSeek V4.1.
+
+        ``next_prefill_tokens`` is the size of the request's next prefill chunk
+        (0 when none follows).
+        """
+        if self.model_type == "deepseek_v41":
+            kwargs["_ced_prefill"] = True
+            kwargs["next_prefill_tokens"] = next_prefill_tokens
+        return self(input_ids, cache=cache, **kwargs)
 
     def __call__(
         self,
@@ -364,12 +660,24 @@ class VLMModelAdapter(nn.Module):
         Returns:
             Model output (logits as mx.array)
         """
-        return_hidden = bool(kwargs.get("return_hidden", False))
+        # Consume the scheduler proof before doing any work. A failed/cancelled
+        # call therefore cannot leave a text-only capability armed for a later
+        # media or generic request. Each external prefill chunk explicitly
+        # re-arms it at its own model-call boundary.
+        prefill_text_positions = self._qwen4_text_prefill_positions
+        step_text_positions = self._qwen4_step_text_positions
+        self._qwen4_text_prefill_positions = False
+        self._set_language_prompt_ids(cache)
+        # Layer captures (block drafter prefill seeds) also need the full
+        # output object rather than bare logits.
+        return_hidden = bool(kwargs.get("return_hidden", False)) or bool(
+            kwargs.get("capture_layer_ids")
+        )
         if skip_lm_head:
             # Scheduler prefill chunks discard their logits. Translate the
             # shared cache-only contract into the official Qwen model hook so
             # those chunks do not project every token over the full vocabulary.
-            if self.model_type == "qwen4_exp":
+            if self.model_type in _SKIP_LOGITS_MODEL_TYPES:
                 kwargs["skip_logits"] = True
         inputs_embeds = kwargs.pop("inputs_embeds", None)
         vlm_extra = kwargs.pop("vlm_extra_kwargs", None) or {}
@@ -389,11 +697,20 @@ class VLMModelAdapter(nn.Module):
             if self._uses_mrope and self._batch_rope_deltas is not None and cache is not None:
                 offsets = None
                 for c in cache:
+                    c = self._offset_owner(c)
                     if hasattr(c, "offset"):
                         offsets = c.offset
                         break
                 batch_size, seq_len = input_ids.shape
                 deltas = self._batch_rope_deltas_for_size(batch_size)
+                # The step proof engages only above the context threshold; a
+                # scalar offset is the batch-one case the proof is bound to.
+                qwen4_text_prefill_positions = prefill_text_positions or (
+                    step_text_positions
+                    and is_qwen4_exp_model_type(self.model_type)
+                    and isinstance(offsets, (int, float))
+                    and offsets >= _step_text_positions_min_context()
+                )
                 base_offsets = None
                 if isinstance(offsets, mx.array):
                     if offsets.ndim == 0:
@@ -406,7 +723,10 @@ class VLMModelAdapter(nn.Module):
                 if base_offsets is not None and deltas is not None:
                     positions = base_offsets + deltas.astype(base_offsets.dtype)
                     position_ids = self._position_ids_from_starts(
-                        positions, batch_size, seq_len
+                        positions,
+                        batch_size,
+                        seq_len,
+                        qwen4_text_prefill_positions=(qwen4_text_prefill_positions),
                     )
                     result = self._language_model(
                         input_ids, cache=cache, position_ids=position_ids, **kwargs
@@ -420,13 +740,17 @@ class VLMModelAdapter(nn.Module):
             elif self._uses_mrope and cache is not None:
                 offsets = None
                 for c in cache:
+                    c = self._offset_owner(c)
                     if hasattr(c, "offset") and isinstance(c.offset, mx.array) and c.offset.ndim > 0:
                         offsets = c.offset
                         break
                 if offsets is not None:
                     batch_size, seq_len = input_ids.shape
                     position_ids = self._position_ids_from_starts(
-                        offsets, batch_size, seq_len
+                        offsets,
+                        batch_size,
+                        seq_len,
+                        qwen4_text_prefill_positions=prefill_text_positions,
                     )
                     result = self._language_model(
                         input_ids, cache=cache, position_ids=position_ids, **kwargs

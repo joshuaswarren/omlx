@@ -21,12 +21,16 @@ from typing import Optional
 
 import pytest
 
+from omlx.admin import accuracy_benchmark
+from omlx.admin import benchmark as bench_module
 from omlx.admin.benchmark import (
     BenchmarkRequest,
     BenchmarkRun,
     _benchmark_runs,
     _send_event as bench_send_event,
+    clear_queue,
     get_active_run,
+    get_queue,
 )
 from omlx.admin.accuracy_benchmark import (
     AccuracyBenchmarkRequest,
@@ -55,8 +59,9 @@ async def _drain(
         async with run.cond:
             while seen >= len(run.events) and not run.terminal:
                 try:
-                    await asyncio.wait_for(run.cond.wait(), timeout=timeout)
-                except asyncio.TimeoutError:
+                    async with asyncio.timeout(timeout):
+                        await run.cond.wait()
+                except TimeoutError:
                     break
             new = list(run.events[seen:])
             seen = len(run.events)
@@ -277,6 +282,40 @@ class TestAccuracyBenchmarkSSEReplay:
         assert r1 == r2
 
     @pytest.mark.asyncio
+    async def test_stream_disconnect_leaves_condition_released(self):
+        """A disconnect must not leave run.cond held by a finished task (#3960).
+
+        Starlette cancels a disconnected stream more than once. Here a producer
+        holds the lock across the first cancel and releases it before the
+        stream resumes from the second one.
+        """
+        from omlx.admin import routes as admin_routes
+
+        run = _acc_run()
+        accuracy_benchmark._accuracy_runs[run.bench_id] = run
+        try:
+            response = await admin_routes.stream_accuracy_benchmark(
+                run.bench_id, is_admin=True
+            )
+            reader = asyncio.create_task(response.body_iterator.__anext__())
+            for _ in range(3):
+                await asyncio.sleep(0)
+
+            await run.cond.acquire()
+            reader.cancel()
+            for _ in range(3):
+                await asyncio.sleep(0)
+            reader.cancel()
+            run.cond.release()
+            with pytest.raises(StopAsyncIteration):
+                await reader
+
+            await asyncio.wait_for(acc_send_event(run, {"type": "done"}), 1.0)
+            assert not run.cond.locked()
+        finally:
+            accuracy_benchmark._accuracy_runs.pop(run.bench_id, None)
+
+    @pytest.mark.asyncio
     async def test_last_progress_still_tracked(self):
         # The queue/status REST endpoint relies on `last_progress` for
         # the reconnect hint. The SSE refactor must preserve that.
@@ -289,7 +328,7 @@ class TestAccuracyBenchmarkSSEReplay:
         }
 
 
-# --- Route-level: /api/bench/active + 409 on concurrent start ---------------
+# --- Route-level: /api/bench/active + queueing on concurrent start ----------
 
 
 class _FakeEntry:
@@ -309,6 +348,9 @@ class _FakePool:
     def get_entry(self, model_id):
         return self._entries.get(model_id)
 
+    def _distributed_deployment_for_entry(self, entry):
+        return None
+
 
 @pytest.fixture
 def bench_client(monkeypatch):
@@ -319,7 +361,8 @@ def bench_client(monkeypatch):
     from omlx.admin import routes as admin_routes
 
     _benchmark_runs.clear()
-    admin_routes._get_engine_pool = lambda: _FakePool()
+    clear_queue()
+    monkeypatch.setattr(admin_routes, "_get_engine_pool", lambda: _FakePool())
 
     async def _fake_require_admin():
         return True
@@ -329,6 +372,7 @@ def bench_client(monkeypatch):
     app.dependency_overrides[admin_routes.require_admin] = _fake_require_admin
     yield TestClient(app)
     _benchmark_runs.clear()
+    clear_queue()
 
 
 class TestActiveBenchEndpoint:
@@ -340,6 +384,7 @@ class TestActiveBenchEndpoint:
             "bench_id": None,
             "model_id": None,
             "context_profile": None,
+            "queue": [],
         }
 
     def test_returns_running_run_payload(self, bench_client):
@@ -354,20 +399,18 @@ class TestActiveBenchEndpoint:
         assert r.status_code == 200
         assert r.json() == {
             "running": True,
+            "queue": [],
             "bench_id": "bench-abc",
             "model_id": "model-x",
             "context_profile": "code_python",
             "force_lm_engine": False,
             "external": False,
+            "queue_id": None,
         }
 
 
-class TestConcurrentStartRejection:
-    """Server refuses to start a second throughput bench while one is
-    running — two concurrent runs on the same engine produce mutually-
-    corrupted measurements, and there's no way to recover the data."""
-
-    def test_start_409_when_already_running(self, bench_client):
+class TestConcurrentStartQueueing:
+    def test_start_queues_when_already_running(self, bench_client):
         # Seed a running run in the registry.
         existing = BenchmarkRun(
             bench_id="bench-existing",
@@ -383,13 +426,183 @@ class TestConcurrentStartRejection:
                 "prompt_lengths": [1024],
             },
         )
-        assert r.status_code == 409
+        assert r.status_code == 200, r.text
         body = r.json()
-        assert "already running" in body["detail"].lower()
-        assert "bench-existing" in body["detail"]
-        # Confirm the registry still has only the original run — no
-        # second one was spuriously created and abandoned.
+        assert body["status"] == "queued"
+        assert body["queue_id"].startswith("q-")
+        assert body["queue"] == [
+            {"queue_id": body["queue_id"], "model_id": "model-x", "external": False}
+        ]
         assert len(_benchmark_runs) == 1
+        assert get_queue() == body["queue"]
+
+    def test_start_queues_while_finished_run_uploads(self, bench_client):
+        class _Pending:
+            def done(self):
+                return False
+
+        uploading = BenchmarkRun(
+            bench_id="bench-uploading",
+            request=BenchmarkRequest(model_id="model-x", prompt_lengths=[1024]),
+        )
+        uploading.status = "completed"
+        uploading.task = _Pending()
+        _benchmark_runs[uploading.bench_id] = uploading
+
+        r = bench_client.post(
+            "/admin/api/bench/start",
+            json={"model_id": "model-x", "prompt_lengths": [1024]},
+        )
+        assert r.status_code == 200, r.text
+        assert r.json()["status"] == "queued"
+        assert len(_benchmark_runs) == 1
+
+        r = bench_client.post("/admin/api/bench/bench-uploading/cancel")
+        assert r.status_code == 200, r.text
+        assert get_queue() == []
+        assert uploading.status == "completed"
+
+    def test_other_benchmarks_refuse_while_runs_are_queued(self, bench_client):
+        bench_module.add_to_queue(
+            BenchmarkRequest(model_id="model-x", prompt_lengths=[1024])
+        )
+        for path in ("/admin/api/bench/context/start", "/admin/api/bench/ane-tune/start"):
+            r = bench_client.post(path, json={"model_id": "model-x"})
+            assert r.status_code == 409, r.text
+
+    @pytest.mark.asyncio
+    async def test_queue_runs_after_the_current_run(self, bench_client, monkeypatch):
+        ran = []
+
+        async def _fake_run(run, pool):
+            ran.append(run.request.model_id)
+            run.status = "completed"
+
+        monkeypatch.setattr(bench_module, "run_benchmark", _fake_run)
+        first = bench_module.create_run(
+            BenchmarkRequest(model_id="model-a", prompt_lengths=[1024])
+        )
+        bench_module.add_to_queue(
+            BenchmarkRequest(model_id="model-b", prompt_lengths=[1024])
+        )
+        await bench_module.run_queue(first, None)
+        assert ran == ["model-a", "model-b"]
+        assert get_queue() == []
+
+    @pytest.mark.asyncio
+    async def test_queue_drains_when_a_run_raises(self, bench_client, monkeypatch):
+        ran = []
+
+        async def _fake_run(run, pool):
+            ran.append(run.request.model_id)
+            if run.request.model_id == "model-a":
+                raise RuntimeError("engine exploded")
+            run.status = "completed"
+
+        monkeypatch.setattr(bench_module, "run_benchmark", _fake_run)
+        first = bench_module.create_run(
+            BenchmarkRequest(model_id="model-a", prompt_lengths=[1024])
+        )
+        bench_module.add_to_queue(
+            BenchmarkRequest(model_id="model-b", prompt_lengths=[1024])
+        )
+        await bench_module.run_queue(first, None)
+        assert ran == ["model-a", "model-b"]
+        assert first.error_message == "engine exploded"
+        assert first.terminal is True
+        assert [e["message"] for e in first.events if e["type"] == "error"] == [
+            "engine exploded"
+        ]
+        assert get_queue() == []
+
+    @pytest.mark.asyncio
+    async def test_queue_drops_idle_power_cap_per_promoted_run(
+        self, bench_client, monkeypatch
+    ):
+        drops = []
+
+        async def _fake_run(run, pool):
+            run.status = "completed"
+
+        monkeypatch.setattr(bench_module, "run_benchmark", _fake_run)
+        first = bench_module.create_run(
+            BenchmarkRequest(model_id="model-a", prompt_lengths=[1024])
+        )
+        bench_module.add_to_queue(
+            BenchmarkRequest(model_id="model-b", prompt_lengths=[1024])
+        )
+        bench_module.add_to_queue(
+            BenchmarkRequest(model_id="model-c", prompt_lengths=[1024])
+        )
+        await bench_module.run_queue(first, None, on_start=lambda: drops.append(1))
+        assert drops == [1, 1]
+        assert get_queue() == []
+
+    @pytest.mark.asyncio
+    async def test_queue_still_runs_what_arrived_after_a_cancel(
+        self, bench_client, monkeypatch
+    ):
+        ran = []
+
+        async def _fake_run(run, pool):
+            ran.append(run.request.model_id)
+            if run.request.model_id == "model-a":
+                run.status = "cancelled"
+                bench_module.clear_queue()
+                bench_module.add_to_queue(
+                    BenchmarkRequest(model_id="model-b", prompt_lengths=[1024])
+                )
+                return
+            run.status = "completed"
+
+        monkeypatch.setattr(bench_module, "run_benchmark", _fake_run)
+        first = bench_module.create_run(
+            BenchmarkRequest(model_id="model-a", prompt_lengths=[1024])
+        )
+        await bench_module.run_queue(first, None)
+        assert ran == ["model-a", "model-b"]
+        assert get_queue() == []
+
+    @pytest.mark.asyncio
+    async def test_queue_stops_when_the_pool_shuts_down(
+        self, bench_client, monkeypatch
+    ):
+        ran = []
+        pool = _FakePool()
+
+        async def _fake_run(run, engine_pool):
+            ran.append(run.request.model_id)
+            engine_pool._shutting_down = True
+            run.status = "cancelled"
+
+        monkeypatch.setattr(bench_module, "run_benchmark", _fake_run)
+        first = bench_module.create_run(
+            BenchmarkRequest(model_id="model-a", prompt_lengths=[1024])
+        )
+        bench_module.add_to_queue(
+            BenchmarkRequest(model_id="model-b", prompt_lengths=[1024])
+        )
+        await bench_module.run_queue(first, pool)
+        assert ran == ["model-a"]
+        assert get_queue() == []
+
+    @pytest.mark.asyncio
+    async def test_queue_is_not_left_waiting_without_a_task(
+        self, bench_client, monkeypatch
+    ):
+        async def _never_finishes(run, pool):
+            raise asyncio.CancelledError
+
+        monkeypatch.setattr(bench_module, "run_benchmark", _never_finishes)
+        first = bench_module.create_run(
+            BenchmarkRequest(model_id="model-a", prompt_lengths=[1024])
+        )
+        bench_module.add_to_queue(
+            BenchmarkRequest(model_id="model-b", prompt_lengths=[1024])
+        )
+        with pytest.raises(asyncio.CancelledError):
+            await bench_module.run_queue(first, None)
+        assert get_queue() == []
 
     def test_start_allowed_when_previous_completed(self, bench_client, monkeypatch):
         # A completed prior run must not block a fresh start.
@@ -417,3 +630,32 @@ class TestConcurrentStartRejection:
             },
         )
         assert r.status_code == 200, r.text
+
+
+class TestQueueDelete:
+    def test_remove_by_queue_id(self, bench_client):
+        bench_module.add_to_queue(
+            BenchmarkRequest(model_id="model-x", prompt_lengths=[1024])
+        )
+        queue_id = bench_module.get_queue()[0]["queue_id"]
+
+        r = bench_client.delete(f"/admin/api/bench/queue/{queue_id}")
+        assert r.status_code == 200, r.text
+        assert r.json() == {"queue": []}
+
+        r = bench_client.delete(f"/admin/api/bench/queue/{queue_id}")
+        assert r.status_code == 404
+        assert "not found" in r.json()["detail"]
+
+    def test_remove_keeps_the_other_entries(self, bench_client):
+        bench_module.add_to_queue(
+            BenchmarkRequest(model_id="model-x", prompt_lengths=[1024])
+        )
+        bench_module.add_to_queue(
+            BenchmarkRequest(model_id="model-y", prompt_lengths=[1024])
+        )
+        first, second = bench_module.get_queue()
+
+        r = bench_client.delete(f"/admin/api/bench/queue/{second['queue_id']}")
+        assert r.status_code == 200, r.text
+        assert r.json()["queue"] == [first]

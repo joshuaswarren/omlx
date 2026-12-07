@@ -18,12 +18,28 @@ import mlx.core as mx
 import numpy as np
 import pytest
 
+from omlx.api.grammar import (
+    GRAMMAR_CACHE_LIMIT_BYTES,
+    GrammarConstraintProcessor,
+    create_grammar_compiler,
+)
 from omlx.api.openai_models import StructuredOutputOptions
+from omlx.api.thinking import ThinkingBudgetProcessor
+from omlx.patches.k2_horizon.tool_grammar import compile_tool_grammar
+from omlx.request import Request, SamplingParams
+from omlx.scheduler import Scheduler
+from omlx.server import (
+    _compile_bare_grammar,
+    _compile_with_structural_tag,
+    _grammar_reasoning_parser,
+    _patch_output_format,
+)
 
 try:
-    import xgrammar  # noqa: F401
+    import xgrammar as xgr
     HAS_XGRAMMAR = True
 except ImportError:
+    xgr = None
     HAS_XGRAMMAR = False
 
 requires_xgrammar = pytest.mark.skipif(
@@ -403,6 +419,137 @@ class TestCompileWithStructuralTag:
         tag_arg = compiler.compile_structural_tag.call_args[0][0]
         assert tag_arg["format"]["elements"][1] == user_fmt
 
+    @requires_xgrammar
+    def test_harmony_final_ends_on_return_stop_token(self):
+        """gpt-oss uses <|return|> as EOS, so the final message must end on it."""
+        xgr = pytest.importorskip("xgrammar")
+
+        vocab = [
+            "<|start|>", "<|channel|>", "<|message|>", "<|end|>", "<|return|>",
+            "assistant", "analysis", "final", "Ok", '{"', "name", '":"', "A", '"}',
+        ]
+        ret = vocab.index("<|return|>")
+        compiler = xgr.GrammarCompiler(xgr.TokenizerInfo(vocab, stop_token_ids=[ret]))
+        fmt = {
+            "type": "json_schema",
+            "json_schema": {
+                "type": "object",
+                "properties": {"name": {"type": "string"}},
+                "required": ["name"],
+            },
+        }
+        matcher = xgr.GrammarMatcher(self._call(compiler, fmt, "harmony"))
+        output = [
+            "<|channel|>", "analysis", "<|message|>", "Ok", "<|end|>",
+            "<|start|>", "assistant", "<|channel|>", "final", "<|message|>",
+            '{"', "name", '":"', "A", '"}',
+        ]
+        for token in output:
+            assert matcher.accept_token(vocab.index(token)), token
+
+        bitmask = np.full((1, 1), -1, dtype=np.int32)
+        matcher.fill_next_token_bitmask(bitmask)
+        assert not (bitmask[0, 0] >> vocab.index("<|end|>")) & 1
+        assert matcher.accept_token(ret)
+        assert matcher.is_terminated()
+
+
+class TestInkling2StructuralTag:
+    _VOCAB = [
+        "<|message_model|>", "<|content_text|>", "<|content_thinking|>",
+        "<|end_message|>", "<|content_model_end_sampling|>",
+        "Ok", '{"', "name", '":"', "A", '"}',
+    ]
+    _SCHEMA = {
+        "type": "json_schema",
+        "json_schema": {
+            "type": "object",
+            "properties": {"name": {"type": "string"}},
+            "required": ["name"],
+        },
+    }
+    _JSON = ['{"', "name", '":"', "A", '"}']
+    _END = ["<|end_message|>", "<|content_model_end_sampling|>"]
+
+    def _compile(self, chat_template_kwargs=None):
+        stop = self._VOCAB.index("<|content_model_end_sampling|>")
+        compiler = xgr.GrammarCompiler(
+            xgr.TokenizerInfo(self._VOCAB, stop_token_ids=[stop])
+        )
+        parser = _grammar_reasoning_parser(
+            SimpleNamespace(model_type="inkling2_loop"), None
+        )
+        return _compile_with_structural_tag(
+            compiler, self._SCHEMA, parser, chat_template_kwargs
+        )
+
+    def _allowed(self, matcher, token):
+        bitmask = np.full((1, 1), -1, dtype=np.int32)
+        matcher.fill_next_token_bitmask(bitmask)
+        return bool((bitmask[0, 0] >> self._VOCAB.index(token)) & 1)
+
+    def _accept(self, matcher, tokens):
+        for token in tokens:
+            assert matcher.accept_token(self._VOCAB.index(token)), token
+
+    @requires_xgrammar
+    def test_answer_opens_its_own_text_block(self):
+        matcher = xgr.GrammarMatcher(self._compile({"enable_thinking": False}))
+
+        assert self._allowed(matcher, "<|message_model|>")
+        self._accept(matcher, ["<|message_model|>"])
+        assert not self._allowed(matcher, "<|content_thinking|>")
+        self._accept(matcher, ["<|content_text|>", *self._JSON])
+        assert not self._allowed(matcher, "<|content_model_end_sampling|>")
+        self._accept(matcher, self._END)
+        assert matcher.is_terminated()
+
+    @requires_xgrammar
+    def test_header_rendered_by_the_template_is_accepted(self):
+        matcher = xgr.GrammarMatcher(self._compile({"enable_thinking": False}))
+
+        self._accept(matcher, [*self._JSON, *self._END])
+        assert matcher.is_terminated()
+
+    @requires_xgrammar
+    def test_thinking_block_stays_one_block(self):
+        matcher = xgr.GrammarMatcher(self._compile())
+
+        self._accept(matcher, ["<|message_model|>", "<|content_thinking|>", "Ok"])
+        assert not self._allowed(matcher, "<|content_text|>")
+        assert not self._allowed(matcher, "<|message_model|>")
+
+    @requires_xgrammar
+    @pytest.mark.parametrize(
+        "chat_template_kwargs,thinks",
+        [
+            ({"enable_thinking": False}, False),
+            ({"reasoning_effort": "0.0"}, False),
+            ({"reasoning_effort": "low", "enable_thinking": False}, True),
+        ],
+    )
+    def test_thinking_follows_the_template_effort(self, chat_template_kwargs, thinks):
+        compiled = self._compile(chat_template_kwargs)
+        matcher = xgr.GrammarMatcher(compiled)
+
+        self._accept(matcher, ["<|message_model|>"])
+        assert self._allowed(matcher, "<|content_thinking|>") is thinks
+        assert compiled._omlx_has_thinking_phase is thinks
+
+    @requires_xgrammar
+    def test_json_schema_keeps_the_whitespace_bound(self):
+        compiler = MagicMock()
+        fmt = {"type": "json_schema", "json_schema": {"type": "object"}}
+
+        _compile_with_structural_tag(
+            compiler, fmt, "inkling2", {"enable_thinking": False}
+        )
+
+        tag = compiler.compile_structural_tag.call_args[0][0]
+        answers = [block["content"] for block in tag["format"]["elements"]]
+        assert [answer["max_whitespace_cnt"] for answer in answers] == [32, 32]
+        assert "max_whitespace_cnt" not in fmt
+
 
 class TestCompileBareGrammar:
     """Tests for _compile_bare_grammar."""
@@ -418,7 +565,9 @@ class TestCompileBareGrammar:
         schema = {"type": "object"}
         result = self._call(compiler, {"type": "json_schema", "json_schema": schema})
         assert result == "compiled_json"
-        compiler.compile_json_schema.assert_called_once()
+        compiler.compile_json_schema.assert_called_once_with(
+            json.dumps(schema), max_whitespace_cnt=32
+        )
 
     def test_empty_json_schema(self):
         compiler = MagicMock()
@@ -441,6 +590,23 @@ class TestCompileBareGrammar:
         assert result == "compiled_ebnf"
         compiler.compile_grammar.assert_called_once_with(ebnf)
 
+    @requires_xgrammar
+    def test_json_schema_pattern_repeat_over_128(self):
+        vocab = [chr(i) for i in range(32, 127)] + ["</s>"]
+        compiler = xgr.GrammarCompiler(xgr.TokenizerInfo(vocab))
+        schema = {
+            "type": "object",
+            "properties": {"z": {"type": "string", "pattern": "^[^#]{0,240}$"}},
+            "required": ["z"],
+        }
+        compiled = self._call(compiler, {"type": "json_schema", "json_schema": schema})
+
+        matcher = xgr.GrammarMatcher(compiled)
+        assert matcher.accept_string('{"z":"' + "a" * 240)
+        assert not matcher.accept_string("a")
+        assert matcher.accept_string('"}')
+        assert matcher.is_completed()
+
 
 # =========================================================================
 # _compile_grammar_for_request
@@ -457,6 +623,21 @@ class TestCompileGrammarForRequest:
     def test_returns_none_when_no_grammar_requested(self):
         engine = _make_engine()
         assert self._call(engine) is None
+
+    def test_plain_text_does_not_build_the_grammar_compiler(self):
+        """No format requested: the lazy xgrammar build must not run."""
+        from omlx.server import _compile_grammar_for_request
+
+        touched = []
+
+        class Engine:
+            @property
+            def grammar_compiler(self):
+                touched.append(True)
+                return None
+
+        assert _compile_grammar_for_request(Engine()) is None
+        assert touched == []
 
     def test_raises_when_no_compiler_and_structured_outputs(self):
         from fastapi import HTTPException
@@ -482,7 +663,12 @@ class TestCompileGrammarForRequest:
             "json": {"type": "object", "properties": {"x": {"type": "integer"}}},
         })
         assert result == "compiled_json"
-        compiler.compile_json_schema.assert_called_once()
+        compiler.compile_json_schema.assert_called_once_with(
+            json.dumps(
+                {"type": "object", "properties": {"x": {"type": "integer"}}}
+            ),
+            max_whitespace_cnt=32,
+        )
 
     def test_bare_regex(self):
         compiler = MagicMock()
@@ -561,6 +747,27 @@ class TestCompileGrammarForRequest:
         )
         mock_get_tag.assert_called_once_with("qwen", reasoning=False)
 
+    @requires_xgrammar
+    @patch("xgrammar.get_builtin_structural_tag")
+    def test_tag_without_output_slot_degrades_response_format(self, mock_get_tag):
+        """A tag with no output slot must not compile an unconstrained answer."""
+        mock_tag = MagicMock()
+        mock_tag.model_dump.return_value = {
+            "type": "structural_tag",
+            "format": {"type": "const_string", "value": "x"},
+        }
+        mock_get_tag.return_value = mock_tag
+        compiler = MagicMock()
+        engine = _make_engine(grammar_compiler=compiler)
+
+        result = self._call(
+            engine,
+            response_format={"type": "json_object"},
+            reasoning_parser="kimi_k3",
+        )
+        assert result is None
+        compiler.compile_structural_tag.assert_not_called()
+
     def test_no_reasoning_parser_uses_bare_grammar(self):
         """Without reasoning_parser, bare grammar compilation is used."""
         compiler = MagicMock()
@@ -573,7 +780,9 @@ class TestCompileGrammarForRequest:
             reasoning_parser=None,
         )
         assert result == "compiled_bare"
-        compiler.compile_json_schema.assert_called_once()
+        compiler.compile_json_schema.assert_called_once_with(
+            json.dumps({"type": "object"}), max_whitespace_cnt=32
+        )
         compiler.compile_structural_tag.assert_not_called()
 
     def test_compilation_error_raises_for_structured_outputs(self):
@@ -784,6 +993,39 @@ class TestResponseFormatWarningHeader:
             assert "\n" not in header and "\r" not in header
 
 
+class TestCreateGrammarCompiler:
+    def test_cache_limit_defaults_to_bound(self):
+        """The VLM engine passes no limit, so the default must be bounded."""
+        xgr = pytest.importorskip("xgrammar")
+        info = xgr.TokenizerInfo([f"<tok_{i}>" for i in range(8)])
+        with patch.object(xgr.TokenizerInfo, "from_huggingface", return_value=info):
+            compiler = create_grammar_compiler(
+                object(), SimpleNamespace(), stop_token_ids={_STOP_TOKEN_ID}
+            )
+
+        assert compiler.cache_limit_bytes == GRAMMAR_CACHE_LIMIT_BYTES
+
+    def test_completed_grammar_allows_every_stop_token(self):
+        xgr = pytest.importorskip("xgrammar")
+        vocab = [f"<tok_{i}>" for i in range(8)]
+        vocab[5] = "ok"
+
+        def from_huggingface(tokenizer, **kwargs):
+            return xgr.TokenizerInfo(vocab, stop_token_ids=kwargs["stop_token_ids"])
+
+        with patch.object(xgr.TokenizerInfo, "from_huggingface", from_huggingface):
+            compiler = create_grammar_compiler(
+                object(), SimpleNamespace(), stop_token_ids={2, 3}
+            )
+        proc = GrammarConstraintProcessor(
+            compiler.compile_grammar('root ::= "ok"'), len(vocab)
+        )
+
+        proc.accept_token(5)
+        logits = proc(mx.array([]), mx.zeros((1, len(vocab))))
+        assert logits[0, 2:4].tolist() == [0, 0]
+
+
 # =========================================================================
 # GrammarConstraintProcessor
 # =========================================================================
@@ -821,6 +1063,60 @@ class TestGrammarConstraintProcessor:
         result_np = np.array(result).flatten()
         assert result_np.shape[0] >= vocab_size
         assert np.any(result_np[:vocab_size] == -np.inf), "Should mask some tokens"
+
+    def test_verify_rows_follow_the_prefix_they_are_called_with(self, compiler):
+        comp, vocab_size = compiler
+        proc = GrammarConstraintProcessor(
+            comp.compile_grammar('root ::= "{" (":" "}" | "," "\\"")'), vocab_size
+        )
+        logits = mx.zeros((vocab_size,))
+
+        def allowed(prefix):
+            row = np.array(proc(mx.array(prefix), logits)).reshape(-1)[:vocab_size]
+            return {chr(i) for i in range(vocab_size) if row[i] != -np.inf}
+
+        assert allowed([7]) == {"{"}
+        assert allowed([7, ord("{")]) == {":", ","}
+        assert allowed([7, ord("{"), ord(":")]) == {"}"}
+        assert allowed([7, ord("{"), ord(",")]) == {'"'}
+
+    def test_speculative_stop_token_is_rolled_back(self):
+        xgr = pytest.importorskip("xgrammar")
+        vocab = [f"<tok_{i}>" for i in range(256)]
+        vocab[2] = "</s>"
+        vocab[ord("{")] = "{"
+        vocab[ord("}")] = "}"
+        vocab[ord(",")] = ","
+        comp = xgr.GrammarCompiler(
+            xgr.TokenizerInfo(vocab, xgr.VocabType.RAW, stop_token_ids=[2])
+        )
+        proc = GrammarConstraintProcessor(
+            comp.compile_grammar('root ::= "{" ("}" | "," "}")'), len(vocab)
+        )
+        logits = mx.zeros((len(vocab),))
+
+        def allowed(prefix):
+            row = np.array(proc(mx.array(prefix), logits)).reshape(-1)[: len(vocab)]
+            return {i for i in range(len(vocab)) if row[i] != -np.inf}
+
+        allowed([7])
+        assert allowed([7, ord("{")]) == {ord("}"), ord(",")}
+        assert allowed([7, ord("{"), ord("}")]) == {2}
+        allowed([7, ord("{"), ord("}"), 2])
+        assert proc._terminated
+        assert allowed([7, ord("{"), ord(",")]) == {ord("}")}
+        assert not proc._terminated
+
+    def test_stop_token_text_does_not_complete_grammar(self, compiler):
+        comp, vocab_size = compiler
+        proc = GrammarConstraintProcessor(comp.compile_regex(".+"), vocab_size)
+
+        logits = proc(mx.array([]), mx.zeros((1, vocab_size)))
+        assert logits[0, _STOP_TOKEN_ID].item() == -mx.inf
+
+        proc.accept_token(ord("{"))
+        logits = proc(mx.array([]), mx.zeros((1, vocab_size)))
+        assert logits[0, _STOP_TOKEN_ID].item() == 0
 
     def test_passthrough_after_termination(self, compiler):
         """After grammar terminates, logits should pass through unmodified."""
@@ -990,6 +1286,250 @@ class TestSchedulerGrammarPath:
 
 
 # =========================================================================
+# Thinking budget with grammar constraints
+# =========================================================================
+
+_BUDGET_VOCAB = [bytes([i]) for i in range(256)] + [
+    b"</think>",
+    b"<think>",
+    b"</s>",
+    b"<|im_end|>",
+    b"<ifm|tool_calls>",
+    b"</ifm|tool_calls>",
+    b"<ifm|tool_call>",
+    b"</ifm|tool_call>",
+    b"<ifm|arg_key>",
+    b"<mm:think>",
+    b"</mm:think>",
+    b"<|message_model|>",
+    b"<|content_thinking|>",
+    b"<|content_text|>",
+    b"<|end_message|>",
+]
+_THINK_END, _THINK_START, _BUDGET_STOP = 256, 257, 258
+_MM_THINK_START, _MM_THINK_END = 265, 266
+_INK_MODEL, _INK_THINKING, _INK_TEXT, _INK_END = 267, 268, 269, 270
+
+
+def _budget_processors(
+    compiled, think_end=_THINK_END, think_start=_THINK_START, trailing=None
+):
+    scheduler = MagicMock(spec=Scheduler)
+    scheduler._xtc_special_tokens = set()
+    scheduler._model_suppress_tokens = set()
+    scheduler._get_model_vocab_size.return_value = len(_BUDGET_VOCAB)
+    scheduler._get_think_token_id.return_value = _THINK_START
+    scheduler._resolve_think_end_token_ids.return_value = [think_end]
+    scheduler._resolve_think_close_pattern.return_value = (None, None)
+    scheduler._resolve_output_parser_thinking_trailing_ids.return_value = trailing
+    scheduler._get_output_parser_thinking_end_text.return_value = (
+        _BUDGET_VOCAB[think_end].decode()
+    )
+    scheduler._get_output_parser_thinking_start_text.return_value = (
+        _BUDGET_VOCAB[think_start].decode()
+    )
+    scheduler._encode_thinking_marker.side_effect = (
+        lambda text: [_BUDGET_VOCAB.index(text.encode())]
+    )
+    scheduler._thinking_budget_token_to_piece.side_effect = (
+        lambda token: _BUDGET_VOCAB[token]
+    )
+    params = SamplingParams(temperature=0, thinking_budget=1, compiled_grammar=compiled)
+    request = Request(request_id="grammar-budget", prompt="test", sampling_params=params)
+    request.needs_think_prefix = True
+    request.think_end_token_id = think_end
+    return Scheduler._build_sampler_and_processors(scheduler, params, request)[1]
+
+
+def _has_budget(processors):
+    return any(isinstance(p, ThinkingBudgetProcessor) for p in processors)
+
+
+def _sample_through(processors, expected, preferred=lambda token: token):
+    grammar = next(p for p in processors if isinstance(p, GrammarConstraintProcessor))
+    history = []
+    for token in expected:
+        logits = mx.full((len(_BUDGET_VOCAB),), -10.0)
+        logits[preferred(token)] = 10.0
+        for processor in processors:
+            logits = processor(mx.array(history, dtype=mx.int32), logits)
+        assert bool(mx.any(mx.isfinite(logits)).item())
+        sampled = int(mx.argmax(logits).item())
+        assert sampled == token
+        grammar.accept_token(sampled)
+        history.append(sampled)
+    assert grammar.is_terminated
+
+
+@requires_xgrammar
+class TestGrammarThinkingBudget:
+    """Thinking budgets must not inject tokens into whole-output grammars."""
+
+    @pytest.fixture(scope="class")
+    def compiler(self):
+        return xgr.GrammarCompiler(
+            xgr.TokenizerInfo(
+                _BUDGET_VOCAB, xgr.VocabType.RAW, stop_token_ids=[_BUDGET_STOP]
+            )
+        )
+
+    @pytest.mark.parametrize(
+        "fmt, expected",
+        [
+            ({"type": "grammar", "grammar": 'root ::= "abc"'}, "abc"),
+            ({"type": "regex", "pattern": "abc"}, "abc"),
+            (
+                {
+                    "type": "json_schema",
+                    "json_schema": {
+                        "type": "object",
+                        "properties": {"answer": {"const": "yes"}},
+                        "required": ["answer"],
+                        "additionalProperties": False,
+                    },
+                },
+                '{"answer":"yes"}',
+            ),
+        ],
+    )
+    def test_bare_grammar_skips_budget(self, compiler, fmt, expected):
+        processors = _budget_processors(_compile_bare_grammar(compiler, fmt))
+        assert not _has_budget(processors)
+        _sample_through(processors, [*expected.encode(), _BUDGET_STOP])
+
+    @pytest.mark.parametrize("reasoning", [False, True])
+    def test_structural_grammar_accepts_budget_close(self, compiler, reasoning):
+        compiled = _compile_with_structural_tag(
+            compiler,
+            {"type": "regex", "pattern": "abc"},
+            "qwen_3_5",
+            {"enable_thinking": reasoning},
+        )
+        expected = [_THINK_END, ord("\n"), ord("\n")] if reasoning else []
+        # The model prefers to keep reasoning; the budget must force the close.
+        _sample_through(
+            _budget_processors(compiled),
+            [*expected, *b"abc", _BUDGET_STOP],
+            preferred=lambda token: ord("x") if token == _THINK_END else token,
+        )
+
+    # Qwen3 leaves <think> to the model; Qwen3.5 puts it at the end of the prompt.
+    @pytest.mark.parametrize("opener", [[_THINK_START], []])
+    def test_open_reasoning_accepts_model_opener(self, compiler, opener):
+        compiled = _compile_with_structural_tag(
+            compiler, {"type": "regex", "pattern": "abc"}, "qwen_3", None
+        )
+        matcher = xgr.GrammarMatcher(compiled)
+        for token in [*opener, *b"x", _THINK_END, *b"\n\nabc", _BUDGET_STOP]:
+            assert matcher.accept_token(token), _BUDGET_VOCAB[token]
+        assert matcher.is_terminated()
+
+    def test_minimax_m3_budget_close_starts_output(self, compiler):
+        compiled = _compile_with_structural_tag(
+            compiler,
+            {"type": "regex", "pattern": "abc"},
+            "minimax_m3",
+            {"enable_thinking": True},
+        )
+        _sample_through(
+            _budget_processors(compiled, think_end=_MM_THINK_END),
+            [_MM_THINK_END, *b"abc", _BUDGET_STOP],
+            preferred=lambda token: ord("x") if token == _MM_THINK_END else token,
+        )
+
+    # The adaptive prompt leaves <mm:think> to the model, so the budget must not
+    # count, or force a close into, an answer that skips reasoning.
+    @pytest.mark.parametrize(
+        "expected",
+        [[*b"abc"], [_MM_THINK_START, _MM_THINK_END, *b"abc"]],
+    )
+    def test_minimax_m3_adaptive_budget_waits_for_opener(self, compiler, expected):
+        compiled = _compile_with_structural_tag(
+            compiler, {"type": "regex", "pattern": "abc"}, "minimax_m3", {}
+        )
+        _sample_through(
+            _budget_processors(
+                compiled, think_end=_MM_THINK_END, think_start=_MM_THINK_START
+            ),
+            [*expected, _BUDGET_STOP],
+            preferred=lambda token: ord("x") if token == _MM_THINK_END else token,
+        )
+
+    @pytest.mark.parametrize(
+        "expected",
+        [
+            [_INK_MODEL, _INK_TEXT, *b"abc", _INK_END],
+            [
+                _INK_MODEL, _INK_THINKING, _INK_END,
+                _INK_MODEL, _INK_TEXT, *b"abc", _INK_END,
+            ],
+        ],
+    )
+    def test_inkling2_budget_close_opens_the_text_block(self, compiler, expected):
+        compiled = _compile_with_structural_tag(
+            compiler, {"type": "regex", "pattern": "abc"}, "inkling2", {}
+        )
+        first_end = iter([True] if _INK_THINKING in expected else [])
+        _sample_through(
+            _budget_processors(
+                compiled,
+                think_end=_INK_END,
+                think_start=_INK_THINKING,
+                trailing=[_INK_MODEL, _INK_TEXT],
+            ),
+            [*expected, _BUDGET_STOP],
+            preferred=lambda token: (
+                ord("x") if token == _INK_END and next(first_end, False) else token
+            ),
+        )
+
+    @pytest.mark.parametrize(
+        "ct_kwargs, output",
+        [
+            # The default adaptive prompt has no opener; the model may think or not.
+            ({}, [_MM_THINK_START, *b"x", _MM_THINK_END, *b"abc"]),
+            ({}, [*b"abc"]),
+            (
+                {"thinking_mode": "adaptive", "enable_thinking": True},
+                [_MM_THINK_END, *b"abc"],
+            ),
+            # The enabled prompt ends with <mm:think>; disabled ends with </mm:think>.
+            ({"enable_thinking": True}, [*b"x", _MM_THINK_END, *b"abc"]),
+            ({"thinking_mode": "disabled", "enable_thinking": True}, [*b"abc"]),
+        ],
+    )
+    def test_minimax_m3_grammar_follows_template_thinking_mode(
+        self, compiler, ct_kwargs, output
+    ):
+        compiled = _compile_with_structural_tag(
+            compiler, {"type": "regex", "pattern": "abc"}, "minimax_m3", ct_kwargs
+        )
+        matcher = xgr.GrammarMatcher(compiled)
+        for token in [*output, _BUDGET_STOP]:
+            assert matcher.accept_token(token), _BUDGET_VOCAB[token]
+        assert matcher.is_terminated()
+
+    def test_unconstrained_output_keeps_budget(self):
+        assert _has_budget(_budget_processors(None))
+
+    def test_k2_tool_grammar_keeps_budget(self, compiler):
+        compiled = compile_tool_grammar(compiler, [{"function": {"name": "read_file"}}])
+        assert _has_budget(_budget_processors(compiled))
+
+    def test_reasoning_marker_does_not_leak_through_compiler_cache(self, compiler):
+        fmt = {"type": "regex", "pattern": "abc"}
+        for reasoning in (True, False, True):
+            compiled = _compile_with_structural_tag(
+                compiler, fmt, "qwen_3_5", {"enable_thinking": reasoning}
+            )
+            assert _has_budget(_budget_processors(compiled)) == reasoning
+        tag = xgr.get_builtin_structural_tag("qwen_3_5", reasoning=True).model_dump()
+        assert _patch_output_format(tag, fmt)
+        raw = compiler.compile_structural_tag(tag)
+        assert not _has_budget(_budget_processors(raw))
+
+
+# =========================================================================
 # GrammarConstraintProcessor.advance (batched mode)
 # =========================================================================
 
@@ -1061,41 +1601,6 @@ class TestGrammarProcessorAdvance:
         comp, vs = compiler
         proc = GrammarConstraintProcessor(comp.compile_grammar('root ::= "x"'), vs)
         assert isinstance(proc.matcher, xgr.GrammarMatcher)
-
-
-# =========================================================================
-# _apply_batched_grammar (scheduler _step integration)
-# =========================================================================
-
-class TestApplyBatchedGrammar:
-    """Tests for the batched grammar path in _step."""
-
-    @pytest.fixture()
-    def setup(self):
-        xgr = pytest.importorskip("xgrammar")
-        vocab = [f"<tok_{i}>" for i in range(256)]
-        vocab[ord("a")] = "a"
-        vocab[ord("b")] = "b"
-        vocab[ord("{")] = "{"
-        vocab[ord("}")] = "}"
-        ti = xgr.TokenizerInfo(vocab)
-        comp = xgr.GrammarCompiler(ti)
-        return comp, len(vocab)
-
-    @pytest.mark.skip(reason="Batched grammar optimization removed in mlx-lm BatchGenerator refactor. Grammar now runs via per-request logits_processors in GenerationBatch._step().")
-    def test_batched_grammar_masks_logits(self, setup):
-        """Batched grammar correctly masks logits for multiple requests."""
-        pass
-
-    @pytest.mark.skip(reason="Batched grammar optimization removed in mlx-lm BatchGenerator refactor. Grammar now runs via per-request logits_processors in GenerationBatch._step().")
-    def test_non_grammar_processors_still_run(self, setup):
-        """ThinkingBudgetProcessor and other processors still run per-request."""
-        pass
-
-    @pytest.mark.skip(reason="Batched grammar optimization removed in mlx-lm BatchGenerator refactor. Grammar now runs via per-request logits_processors in GenerationBatch._step().")
-    def test_terminated_processors_skipped(self, setup):
-        """Terminated grammar processors don't participate in batch fill."""
-        pass
 
 
 # =========================================================================

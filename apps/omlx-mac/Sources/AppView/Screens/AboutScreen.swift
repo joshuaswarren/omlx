@@ -50,18 +50,20 @@ private struct HeroCard: View {
                 .interpolation(.high)
                 .frame(width: 69, height: 69)
             VStack(alignment: .leading, spacing: 4) {
-                Text("oMLX")
-                    .font(.omlxText(22, weight: .semibold))
+                Text(String(localized: "common.app_name",
+                            defaultValue: "oMLX",
+                            comment: "Product name shown as the About screen title"))
+                    .font(.omlxText(DesignTokens.FontSize.title1, weight: .semibold))
                     .foregroundStyle(theme.text)
                 Text(String(localized: "about.hero.tagline",
                             defaultValue: "Local AI, no more waiting on your Mac.",
                             comment: "Tagline shown under the oMLX product name on the About screen hero card"))
-                    .font(.omlxText(12))
+                    .font(.omlxText(DesignTokens.FontSize.callout))
                     .foregroundStyle(theme.textSecondary)
                 Text(String(localized: "about.hero.version",
                             defaultValue: "Version \(version) · build \(build)",
                             comment: "Version + build line on the About screen hero card; placeholders are the bundle short version string and bundle version"))
-                    .font(.omlxMono(11))
+                    .font(.omlxMono(DesignTokens.FontSize.subheadline))
                     .foregroundStyle(theme.textTertiary)
             }
             Spacer(minLength: 8)
@@ -69,9 +71,9 @@ private struct HeroCard: View {
         .padding(18)
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(theme.groupBg)
-        .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .clipShape(RoundedRectangle(cornerRadius: theme.cornerRadius, style: .continuous))
         .overlay(
-            RoundedRectangle(cornerRadius: 12, style: .continuous)
+            RoundedRectangle(cornerRadius: theme.cornerRadius, style: .continuous)
                 .strokeBorder(theme.groupBorder, lineWidth: 0.5)
         )
         .padding(.horizontal, 14)
@@ -153,7 +155,7 @@ private struct LicenseSection: View {
                         Text(String(localized: "about.license.name",
                                     defaultValue: "Apache License 2.0",
                                     comment: "Name of the open-source license shown on the About screen"))
-                            .font(.omlxText(13, weight: .medium))
+                            .font(.omlxText(DesignTokens.FontSize.body, weight: .medium))
                             .foregroundStyle(theme.text)
                     }
                     Text(String(localized: "about.license.notice",
@@ -200,7 +202,7 @@ private struct CreditsSection: View {
             role: String(localized: "about.credits.mlx_vlm.role",
                          defaultValue: "Vision-language models on MLX",
                          comment: "About screen Credits row: role/description for the mlx-vlm project"),
-            url: URL(string: "https://github.com/Blaizzy/mlx-vlm")!
+            url: URL(string: "https://github.com/Neywa-Labs/mlx-vlm")!
         ),
         Credit(
             name: "mlx-embeddings",
@@ -214,7 +216,7 @@ private struct CreditsSection: View {
             role: String(localized: "about.credits.mlx_audio.role",
                          defaultValue: "Audio (STT / TTS / STS) models on MLX",
                          comment: "About screen Credits row: role/description for the mlx-audio project"),
-            url: URL(string: "https://github.com/Blaizzy/mlx-audio")!
+            url: URL(string: "https://github.com/Neywa-Labs/mlx-audio")!
         ),
     ]
 

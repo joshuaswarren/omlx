@@ -8,9 +8,16 @@ import sys
 import types
 from types import SimpleNamespace
 
+import pytest
+from mlx_lm.tokenizer_utils import BPEStreamingDetokenizer, TokenizerWrapper
+from mlx_lm.tool_parsers import json_tools, qwen3_coder
+
 from omlx.adapter.gemma4 import Gemma4OutputParserSession
 from omlx.adapter.harmony import load_harmony_gpt_oss_encoding
 from omlx.adapter.output_parser import detect_output_parser
+from omlx.api.tool_calling import parse_tool_calls
+from omlx.api.utils import _chat_template_supports_tool_role
+from omlx.patches.ernie5_5.processing import Processor
 
 
 class FakeDetokenizer:
@@ -66,6 +73,118 @@ class CohereTokenizer:
 
     def decode(self, token_ids, skip_special_tokens: bool = True):
         return "".join(self._token_map[token_id] for token_id in token_ids)
+
+
+def test_k2_reasoning_modes_and_tool_envelopes():
+    from omlx.api.tool_calling import parse_tool_calls
+    from omlx.patches.k2_horizon.tool_parser import parse_tool_call
+
+    markers = [
+        f"{prefix}ifm|{name}>"
+        for name in ("think", "think_fast", "think_faster", "tool_calls")
+        for prefix in ("<", "</")
+    ]
+    ids = {marker: i + 10 for i, marker in enumerate(markers)}
+
+    class Tokenizer(CohereTokenizer):
+        has_tool_calling = True
+        tool_call_start, tool_call_end = markers[-2:]
+        tool_parser = staticmethod(parse_tool_call)
+
+        def convert_tokens_to_ids(self, text):
+            return ids.get(text, -1)
+
+        def encode(self, text, **kwargs):
+            return [ids[text]] if text in ids else []
+
+    tokenizer = Tokenizer(
+        {
+            **{value: key for key, value in ids.items()},
+            1: "reason",
+            2: "answer",
+            3: '<ifm|tool_call>{"name":"weather","arguments":{"city":"Paris"}}</ifm|tool_call>',
+        }
+    )
+    factory = detect_output_parser("k2", tokenizer, {"model_type": "k2_horizon"})
+    tools = [{"type": "function", "function": {"name": "weather"}}]
+    for mode in ("think", "think_fast", "think_faster"):
+        session = factory.create_session(tokenizer)
+        tokens = [
+            ids[f"<ifm|{mode}>"],
+            1,
+            ids[f"</ifm|{mode}>"],
+            2,
+            ids[markers[-2]],
+            3,
+            ids[markers[-1]],
+        ]
+        text = "".join(session.process_token(token).stream_text for token in tokens)
+        final = session.finalize()
+        assert text + final.stream_text == (
+            "<think>\nreason</think>answer<ifm|tool_calls>"
+            + tokenizer.decode([3])
+            + "</ifm|tool_calls>"
+        )
+        assert final.tool_calls == []
+        clean, calls = parse_tool_calls(text + final.stream_text, tokenizer, tools)
+        assert clean == "answer"
+        assert calls[0].function.name == "weather"
+        assert json.loads(calls[0].function.arguments) == {"city": "Paris"}
+
+
+class ErnieTokenizer:
+    tokens = [
+        "<ernie:tool_call>",
+        "</ernie:tool_call>",
+        "<ernie:think>",
+        "</ernie:think>",
+        "Hi",
+        "\u0120",
+        "ok",
+        '<invoke\u0120name="weather"><parameter\u0120name="days">3</parameter></invoke>',
+    ]
+
+    def __len__(self):
+        return len(self.tokens)
+
+    def convert_ids_to_tokens(self, ids):
+        return [self.tokens[i] for i in ids]
+
+    def convert_tokens_to_ids(self, token):
+        return self.tokens.index(token) if token in self.tokens else -1
+
+    @property
+    def detokenizer(self):
+        return BPEStreamingDetokenizer(self)
+
+
+def test_ernie55_think_markers_and_tool_calls():
+    tokenizer = ErnieTokenizer()
+    Processor(tokenizer)
+    factory = detect_output_parser("ernie", tokenizer, {"model_type": "ernie5_5_moe"})
+    session = factory.create_session(tokenizer)
+    session.notify_prefilled_thought()
+    text = "".join(
+        session.process_token(token).stream_text for token in (4, 5, 3, 6, 0, 7, 1)
+    )
+    text += session.finalize().stream_text
+    call = '<invoke name="weather"><parameter name="days">3</parameter></invoke>'
+    assert text == f"Hi </think>ok<ernie:tool_call>{call}</ernie:tool_call>"
+    tools = [
+        {
+            "type": "function",
+            "function": {
+                "name": "weather",
+                "parameters": {"properties": {"days": {"type": "integer"}}},
+            },
+        }
+    ]
+    clean, calls = parse_tool_calls(text.split("</think>")[1], tokenizer, tools)
+    assert clean == "ok"
+    assert json.loads(calls[0].function.arguments) == {"days": 3}
+    broken = "ok<ernie:tool_call>not a call</ernie:tool_call>"
+    assert parse_tool_calls(broken, tokenizer, tools) == (broken, None)
+    assert _chat_template_supports_tool_role(tokenizer)
 
 
 class DeepSeekV4Tokenizer(CohereTokenizer):
@@ -175,6 +294,13 @@ class ByteFallbackTokenizer:
         "<0x9E>": 2,
         "<0xA0>": 3,
     }
+
+    def __len__(self):
+        return len(self.vocab)
+
+    def convert_ids_to_tokens(self, ids):
+        reverse = {value: key for key, value in self.vocab.items()}
+        return [reverse[token_id] for token_id in ids]
 
     def decode(self, token_ids, skip_special_tokens: bool = True):
         table = {
@@ -771,14 +897,14 @@ class TestOutputParserFactory:
         assert factory.kind == "minimax_m3"
 
     def test_minimax_m3_parser_extracts_tool_calls(self, monkeypatch):
-        module = types.ModuleType("mlx_vlm.tool_parsers.minimax_m3")
+        module = types.ModuleType("mlx_vlm.tools.parsers.minimax_m3")
 
         def parse_tool_call(text):
             assert "lookup" in text
             return {"name": "lookup", "arguments": {"query": "mlx"}}
 
         module.parse_tool_call = parse_tool_call
-        monkeypatch.setitem(sys.modules, "mlx_vlm.tool_parsers.minimax_m3", module)
+        monkeypatch.setitem(sys.modules, "mlx_vlm.tools.parsers.minimax_m3", module)
 
         start = "]<]minimax[>[<tool_call>"
         end = "]<]minimax[>[</tool_call>"
@@ -812,6 +938,57 @@ class TestOutputParserFactory:
         assert "".join(visible) + final.visible_text == "before  after"
         assert final.tool_calls == [{"name": "lookup", "arguments": '{"query":"mlx"}'}]
         assert final.finish_reason == "tool_calls"
+
+    def test_minimax_m3_parser_flags_a_call_it_cannot_parse(self, monkeypatch):
+        module = types.ModuleType("mlx_vlm.tools.parsers.minimax_m3")
+
+        def parse_tool_call(text):
+            raise ValueError("MiniMax M3 tool invocation has invalid tag")
+
+        module.parse_tool_call = parse_tool_call
+        monkeypatch.setitem(sys.modules, "mlx_vlm.tools.parsers.minimax_m3", module)
+        ns = "]<]minimax[>["
+        tokenizer = CohereTokenizer(
+            {
+                1: "Let me validate the policy.",
+                2: f'{ns}<tool_call>{ns}<invoke name="validate">{ns}</invoke>'
+                f"{ns}</tool_call>",
+            }
+        )
+        factory = detect_output_parser(
+            "MiniMax-M3-4bit",
+            tokenizer,
+            {"model_type": "minimax_m3_vl"},
+        )
+        session = factory.create_session(tokenizer)
+        for token_id in (1, 2):
+            session.process_token(token_id)
+
+        assert session.finalize().tool_call_failed
+
+    @pytest.mark.parametrize(
+        "key", ["ec2:ResourceTag/lab:managed", "/index.html", "Order Date"]
+    )
+    def test_minimax_m3_parser_keeps_any_argument_key(self, key):
+        ns = "]<]minimax[>["
+        tokenizer = CohereTokenizer(
+            {
+                1: f'{ns}<tool_call>{ns}<invoke name="save">{ns}<files>'
+                f"{ns}<{key}>x{ns}</{key}>{ns}</files>{ns}</invoke>{ns}</tool_call>"
+            }
+        )
+        factory = detect_output_parser(
+            "MiniMax-M3-4bit",
+            tokenizer,
+            {"model_type": "minimax_m3_vl"},
+        )
+        session = factory.create_session(tokenizer)
+        session.process_token(1)
+
+        final = session.finalize()
+
+        assert final.finish_reason == "tool_calls"
+        assert json.loads(final.tool_calls[0]["arguments"]) == {"files": {key: "x"}}
 
     def test_minimax_m3_parser_normalizes_thinking_and_strips_eos(self):
         tokenizer = CohereTokenizer(
@@ -1019,6 +1196,58 @@ class TestOutputParserFactory:
         thinking, content = extract_thinking(output_text)
         assert thinking == "Let me think about this"
         assert content == "Four"
+
+    @staticmethod
+    def _labeled_json_tools(template, parser=json_tools.parse_tool_call):
+        tokenizer = TokenizerWrapper.__new__(TokenizerWrapper)
+        tokenizer._tokenizer = SimpleNamespace(
+            chat_template=template,
+            encode=lambda text, **kwargs: list(text.encode()),
+        )
+        tokenizer._chat_template = None
+        tokenizer._tool_parser = parser
+        tokenizer._tool_call_start = "<tool_call>"
+        tokenizer._tool_call_end = "</tool_call>"
+        tokenizer._tool_call_start_tokens = (1,)
+        tokenizer._tool_call_end_tokens = (2,)
+        return tokenizer
+
+    @pytest.mark.parametrize(
+        "template, expected",
+        [
+            ("<tool_call>\n<function=", "qwen3_coder"),
+            # MiMo: no newline, so MLX-LM alone infers json_tools (#4933).
+            ("'<tool_call><function=' ~ tool_call.name ~ '>'", "qwen3_coder"),
+            ("<arg_key>", "glm47"),
+            ("[TOOL_CALLS]", "mistral"),  # Empty end marker.
+        ],
+    )
+    def test_json_tools_label_follows_template_grammar(self, template, expected):
+        tokenizer = self._labeled_json_tools(template)
+        detect_output_parser("model", tokenizer)
+
+        assert tokenizer.tool_parser.__module__ == f"mlx_lm.tool_parsers.{expected}"
+        start, end = tokenizer.tool_call_start, tokenizer.tool_call_end
+        assert tokenizer.tool_call_start_tokens == tuple(start.encode())
+        assert tokenizer.tool_call_end_tokens == tuple(end.encode())
+
+    @pytest.mark.parametrize(
+        "template, parser, renderer",
+        [
+            ("<tool_call>tool_call.name", json_tools.parse_tool_call, None),
+            ("<arg_key>", qwen3_coder.parse_tool_call, None),
+            ("<arg_key>", json_tools.parse_tool_call, lambda *args: ""),
+        ],
+        ids=["json-template", "specific-label", "custom-renderer"],
+    )
+    def test_tool_parser_kept_without_template_conflict(
+        self, template, parser, renderer
+    ):
+        tokenizer = self._labeled_json_tools(template, parser)
+        tokenizer._chat_template = renderer
+        detect_output_parser("model", tokenizer)
+
+        assert tokenizer.tool_parser is parser
 
 
 class InklingTokenizer:
@@ -1530,6 +1759,18 @@ class TestMuseGlimmerOutputParserSession:
         assert long_text.strip()[:20] in combined
         assert "more text" in combined
         assert not stopped
+
+    @pytest.mark.parametrize(
+        ("model_name", "model_config"),
+        [
+            ("any-name", {"model_type": "muse_spark"}),
+            ("Muse-Spark-Open-816B-A42B-NVFP4", None),
+        ],
+    )
+    def test_muse_spark_uses_channel_parser(self, model_name, model_config):
+        factory = detect_output_parser(model_name, InklingTokenizer({}), model_config)
+        assert factory is not None
+        assert factory.kind == "muse_glimmer"
 
     def test_non_muse_model_not_claimed(self):
         tokenizer = InklingTokenizer({})
