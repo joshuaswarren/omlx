@@ -90,6 +90,7 @@ from .model_settings import (
     specprefill_draft,
     validate_ane_prefill,
 )
+from .model_warm_cache import admission_eligible, ttl_action, ttl_seconds
 from .patches.ernie5_5.loading import draft_head_bytes as ernie5_5_draft_head_bytes
 from .patches.inkling2 import INKLING2_MODEL_TYPES
 from .patches.inkling2.dspark import (
@@ -3424,14 +3425,11 @@ class EnginePool:
         """
         candidates = []
         for mid, e in self._entries.items():
-            if e.engine is None or e.is_pinned:
-                continue
-            if e.in_use > 0:
-                continue
-            if self._entry_has_active_requests(e):
+            active = self._entry_has_active_requests(e)
+            if e.engine is not None and not e.is_pinned and e.in_use <= 0 and active:
                 logger.debug(f"Skipping victim '{mid}': has active requests")
-                continue
-            candidates.append((e.last_access, mid))
+            if admission_eligible(e.engine is not None, e.is_pinned, e.in_use, active):
+                candidates.append((e.last_access, mid))
         if not candidates:
             return None
         candidates.sort()  # Sort by last_access (oldest first)
@@ -5184,23 +5182,28 @@ class EnginePool:
             for model_id, entry in list(self._entries.items()):
                 if entry.engine is None or entry.is_loading or entry.is_pinned:
                     continue
-
                 settings = settings_manager.get_settings(model_id)
-                effective_ttl = settings.ttl_seconds
-                if effective_ttl is None:
-                    effective_ttl = global_idle_timeout_seconds
-                if effective_ttl is None:
-                    continue
-
+                effective_ttl = ttl_seconds(
+                    settings.ttl_seconds, global_idle_timeout_seconds
+                )
                 idle_time = now - entry.last_access
-                if idle_time < effective_ttl:
-                    continue
-
-                # Check if model has active requests
-                has_active = entry.engine.has_active_requests() or entry.in_use > 0
-
-                if has_active:
+                active = (
+                    entry.engine is not None
+                    and (entry.engine.has_active_requests() or entry.in_use > 0)
+                )
+                action = ttl_action(
+                    idle_time,
+                    effective_ttl,
+                    loaded=entry.engine is not None,
+                    pinned=entry.is_pinned,
+                    loading=entry.is_loading,
+                    in_use=entry.in_use,
+                    active=active,
+                )
+                if action == "refresh":
                     entry.last_access = now
+                    continue
+                if action != "unload":
                     continue
 
                 logger.info(
