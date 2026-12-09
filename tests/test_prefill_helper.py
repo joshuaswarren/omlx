@@ -3,6 +3,7 @@
 import itertools
 import json
 import os
+import queue
 import shlex
 import shutil
 import signal
@@ -1155,6 +1156,80 @@ def test_manager_retries_an_offline_helper_on_use(tmp_path, monkeypatch, caplog)
     assert caplog.text.count("not ready") == 2
     assert manager._commands.empty()
     assert manager.status()["state"] == "needs_files"
+    manager.close()
+
+
+class _TimedWaits(queue.Queue):
+    def __init__(self):
+        super().__init__()
+        self.waits = []
+        self.untimed = 0
+        self.budget = 0
+        self._lock = threading.Lock()
+
+    def get(self, block=True, timeout=None):
+        if not block or timeout == manager_module._WATCH_S:
+            return super().get(block, timeout)
+        with self._lock:
+            if timeout is None:
+                self.untimed += 1
+            else:
+                self.waits.append(timeout)
+            spend = timeout is not None and self.budget > 0
+            self.budget -= spend
+        return super().get(not spend)
+
+
+def test_manager_retry_backoff_contract(tmp_path, monkeypatch):
+    """Pins the retry schedule of a helper the manager cannot reach.
+
+    Failed starts wait 15, 30, 60, 120, then 300 s for good. Retry and a lost
+    connection start the schedule over; a retry on use keeps it growing; a
+    problem a retry cannot fix and Stop leave no timed wait at all.
+    """
+    monkeypatch.setattr(manager_module, "_WATCH_S", 0.05)
+    monkeypatch.setattr(manager_module, "_RETRY_ON_USE_S", 0.0)
+    monkeypatch.setattr(
+        manager_module, "queue", SimpleNamespace(Queue=_TimedWaits, Empty=queue.Empty)
+    )
+    attached = []
+    fake = _FakeLauncher(None)
+    fake.unreachable = True
+    manager = _manager(fake, attached, tmp_path / "speeds.json")
+    commands = manager._commands
+    waits = commands.waits
+    commands.budget = 6
+    manager.configure("node-1", None)
+    _wait_until(lambda: len(waits) >= 7, "the manager stopped retrying")
+    assert waits == [15.0, 30.0, 60.0, 120.0, 300.0, 300.0, 300.0]
+    assert manager.status()["state"] == "offline"
+    assert fake.servers == []
+    manager.retry()
+    _wait_until(lambda: len(waits) >= 8, "Retry did not try again")
+    assert waits[7] == 15.0
+    manager.retry_if_offline()
+    _wait_until(lambda: len(waits) >= 9, "a retry on use did not try again")
+    assert waits[8] == 30.0
+    fake.unreachable = False
+    manager.retry_if_offline()
+    _wait_state(manager, "ready")
+    attached[-1].client.close()
+    _wait_until(lambda: len(waits) >= 10, "the lost helper was not retried")
+    assert waits[9] == 15.0
+    assert manager.status()["state"] == "offline"
+    untimed = commands.untimed
+    manager.stop()
+    _wait_until(lambda: commands.untimed > untimed, "Stop left a timed wait")
+    assert manager.status()["state"] == "stopped"
+    assert len(waits) == 10
+    manager.close()
+    fake = _FakeLauncher(None, version="0.0.1")
+    manager = _manager(fake, [], tmp_path / "speeds.json")
+    manager.configure("node-1", None)
+    _wait_until(lambda: manager._commands.untimed >= 2, "the error left a timed wait")
+    status = manager.status()
+    assert status["state"] == "error" and "update it to" in status["reason"]
+    assert manager._commands.waits == []
     manager.close()
 
 
