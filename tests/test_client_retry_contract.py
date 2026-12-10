@@ -14,7 +14,7 @@ from __future__ import annotations
 import asyncio
 import socket
 import sys
-import threading
+import time
 import types
 from unittest.mock import MagicMock, patch
 
@@ -37,19 +37,26 @@ from omlx.prefill_helper import client as helper_client  # noqa: E402
 
 @pytest.fixture(autouse=True)
 def _no_sleep(monkeypatch):
-    """Any time.sleep inside these paths is backoff-by-construction; forbid
-    it. (The clients are async or threaded; a retry loop would need it.)"""
+    """A retry loop needs a wait; forbid them. time.sleep always; a
+    backoff-sized asyncio.sleep is forbidden while the zero-delay tick
+    stays legal."""
 
     def refuse(*_args, **_kwargs):
         raise AssertionError("client retry path slept: backoff is forbidden")
 
-    monkeypatch.setattr(time_mod(), "sleep", refuse)
+    def refuse_async(_delay, *args, **kwargs):
+        if _delay > 0:
+            raise AssertionError(
+                f"client retry path slept: asyncio.sleep({_delay})"
+            )
+        return _async_tick(_delay, *args, **kwargs)
 
+    async def _async_tick(delay, *_a, **_k):
+        return await _real_asyncio_sleep(delay)
 
-def time_mod():
-    import time
-
-    return time
+    _real_asyncio_sleep = asyncio.sleep
+    monkeypatch.setattr(time, "sleep", refuse)
+    monkeypatch.setattr(asyncio, "sleep", refuse_async)
 
 
 class TestPrefillHelperSingleAttempt:
