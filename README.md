@@ -208,7 +208,7 @@ Runs smaller context models with Claude Code by reporting the model's real conte
 
 Load LLMs, VLMs, embedding models, and rerankers within the same server. Models are managed through a combination of automatic and manual controls:
 
-- **LRU eviction**: Least-recently-used models are evicted automatically when memory runs low.
+- **LRU eviction**: Least-recently-used models are evicted automatically when memory runs low. The rules are `lru-unpinned-idle` in [docs/model-warm-cache.md](docs/model-warm-cache.md).
 - **Manual load/unload**: Interactive status badges in the admin panel let you load or unload models on demand.
 - **Model pinning**: Pin frequently used models to keep them always loaded.
 - **Per-model TTL**: Set an idle timeout per model to auto-unload after a period of inactivity.
