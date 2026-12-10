@@ -3480,7 +3480,10 @@ async def health(response: Response):
         }
 
     pool_status = None
+    models_health = None
     if _server_state.engine_pool is not None:
+        from .server_metrics import get_server_metrics
+
         enforcer = _server_state.process_memory_enforcer
         ceiling = 0
         if enforcer is not None:
@@ -3495,6 +3498,28 @@ async def health(response: Response):
             "current_model_memory": _server_state.engine_pool.current_model_memory,
         }
 
+        # Per-model queue depth (scheduler waiting queue) + p50 generation
+        # tok/s from completed requests. Models that served requests but are
+        # now unloaded still report their p50 with queue_depth 0.
+        tps_p50 = get_server_metrics().get_per_model_generation_tps_p50()
+        models_health = {}
+        for entry in _server_state.engine_pool._entries.values():
+            depth = 0
+            engine = entry.engine
+            async_core = getattr(engine, "_engine", None) if engine is not None else None
+            core = getattr(async_core, "engine", None) if async_core is not None else None
+            sched = getattr(core, "scheduler", None) if core is not None else None
+            if sched is not None:
+                depth = len(getattr(sched, "waiting", []))
+            models_health[entry.model_id] = {
+                "queue_depth": depth,
+                "generation_tps_p50": tps_p50.get(entry.model_id, 0.0),
+            }
+        for model_id, p50 in tps_p50.items():
+            models_health.setdefault(
+                model_id, {"queue_depth": 0, "generation_tps_p50": p50}
+            )
+
     loading = not _server_state.pinned_preload_complete
     if loading:
         response.status_code = 503
@@ -3502,6 +3527,7 @@ async def health(response: Response):
         "status": "loading" if loading else "healthy",
         "default_model": _server_state.default_model,
         "engine_pool": pool_status,
+        "models": models_health,
         "mcp": mcp_info,
         "pid": os.getpid(),
     }

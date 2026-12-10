@@ -64,6 +64,57 @@ class TestServerMetrics:
         assert snapshot["total_cached_tokens"] == 100  # 20*5
         assert snapshot["total_requests"] == 5
 
+    def test_per_model_generation_tps_p50(self):
+        """p50 is the median per-request generation tok/s, per model."""
+        metrics = ServerMetrics()
+
+        for tokens, seconds in ((100, 10.0), (50, 1.0), (200, 5.0)):  # 10, 50, 40 tok/s
+            metrics.record_request_complete(
+                prompt_tokens=10,
+                completion_tokens=tokens,
+                generation_duration=seconds,
+                model_id="model-a",
+            )
+        metrics.record_request_complete(
+            prompt_tokens=5,
+            completion_tokens=10,
+            generation_duration=1.0,
+            model_id="model-b",
+        )
+        # no model_id / no generation — contributes no sample
+        metrics.record_request_complete(prompt_tokens=5, completion_tokens=0)
+
+        assert metrics.get_per_model_generation_tps_p50() == {
+            "model-a": 40.0,
+            "model-b": 10.0,
+        }
+
+    def test_per_model_generation_tps_p50_window_and_clear(self):
+        """Samples cap at _TPS_SAMPLE_LIMIT and clear with session metrics."""
+        from omlx.server_metrics import _TPS_SAMPLE_LIMIT
+
+        metrics = ServerMetrics()
+        for _ in range(_TPS_SAMPLE_LIMIT + 10):
+            metrics.record_request_complete(
+                prompt_tokens=1,
+                completion_tokens=100,
+                generation_duration=1.0,
+                model_id="m",
+            )
+        # a slow straggler lands after the window filled — earliest 100-tps
+        # samples roll off, so the median still reads the recent stream
+        metrics.record_request_complete(
+            prompt_tokens=1,
+            completion_tokens=1,
+            generation_duration=1.0,
+            model_id="m",
+        )
+        assert len(metrics._per_model_tps["m"]) == _TPS_SAMPLE_LIMIT
+        assert metrics.get_per_model_generation_tps_p50()["m"] == 100.0
+
+        metrics.clear_metrics()
+        assert metrics.get_per_model_generation_tps_p50() == {}
+
     def test_cache_efficiency(self):
         """Test cache efficiency calculation (cached / prompt tokens)."""
         metrics = ServerMetrics()

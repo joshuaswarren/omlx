@@ -105,10 +105,12 @@ class TestStatusEndpoint:
         """Health should stay healthy when optional memory telemetry fails."""
         pool = MagicMock(spec=[
             "model_count", "loaded_model_count", "current_model_memory",
+            "_entries",
         ])
         pool.model_count = 1
         pool.loaded_model_count = 1
         pool.current_model_memory = 16 * 1024**3
+        pool._entries = {}
         enforcer = MagicMock(spec=["get_final_ceiling"])
         enforcer.get_final_ceiling.side_effect = RuntimeError(
             "host_statistics64 failed"
@@ -122,6 +124,68 @@ class TestStatusEndpoint:
         data = resp.json()
         assert data["status"] == "healthy"
         assert data["engine_pool"]["final_ceiling"] == 0
+        assert data["models"] == {}
+
+    def test_health_reports_per_model_queue_depth_and_tps_p50(self, client):
+        """Health reports each loaded model's scheduler waiting depth plus its
+        p50 generation tok/s from completed requests."""
+        from omlx.server_metrics import get_server_metrics, reset_server_metrics
+
+        scheduler = MagicMock(spec=["waiting"])
+        scheduler.waiting = [1, 2, 3]
+
+        core = MagicMock(spec=["scheduler"])
+        core.scheduler = scheduler
+
+        async_core = MagicMock(spec=["engine"])
+        async_core.engine = core
+
+        engine = MagicMock(spec=["_engine"])
+        engine._engine = async_core
+
+        entry = MagicMock(spec=["model_id", "engine"])
+        entry.model_id = "model-a"
+        entry.engine = engine
+
+        empty_entry = MagicMock(spec=["model_id", "engine"])
+        empty_entry.model_id = "model-b"
+        empty_entry.engine = None
+
+        pool = MagicMock(spec=[
+            "model_count", "loaded_model_count", "current_model_memory",
+            "_entries",
+        ])
+        pool.model_count = 2
+        pool.loaded_model_count = 2
+        pool.current_model_memory = 16 * 1024**3
+        pool._entries = {"model-a": entry, "model-b": empty_entry}
+        self._state.engine_pool = pool
+
+        reset_server_metrics()
+        try:
+            metrics = get_server_metrics()
+            for tokens, seconds in ((100, 10.0), (50, 1.0), (200, 5.0)):  # 10, 50, 40 tok/s
+                metrics.record_request_complete(
+                    prompt_tokens=10,
+                    completion_tokens=tokens,
+                    generation_duration=seconds,
+                    model_id="model-a",
+                )
+            resp = client.get("/health")
+        finally:
+            reset_server_metrics()
+
+        assert resp.status_code == 200
+        data = resp.json()
+        assert data["status"] == "healthy"
+        assert data["models"]["model-a"] == {
+            "queue_depth": 3,
+            "generation_tps_p50": 40.0,
+        }
+        assert data["models"]["model-b"] == {
+            "queue_depth": 0,
+            "generation_tps_p50": 0.0,
+        }
 
     def test_aggregates_active_waiting_requests(self, client):
         """Active/waiting request counts are summed across loaded engines."""
