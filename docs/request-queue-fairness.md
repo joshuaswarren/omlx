@@ -32,8 +32,9 @@ FIFO bypass, `_promote_past_ssd_prefetch` (:11425).
 
 - Newly admitted short requests (`first` set) run before an in-flight
   long chunk when no decode contention exists and every waiting request
-  fits one chunk (:8419-8424). A single long waiter disables this.
-- `too_short_to_pack` sort (:8416-8424): prefills whose remainder is
+  fits one chunk (gate :16460-16475, sort :8429-8430). A single long
+  waiter disables this.
+- `too_short_to_pack` sort (:8420-8428): prefills whose remainder is
   below the packed row minimum are sorted ahead, since they can never
   ride the packed forward and would otherwise wait for a longer head's
   whole prefill.
@@ -91,10 +92,11 @@ Each gate `break`s `_schedule_waiting` until it clears. Bounds differ:
    request-by-request under persistent pressure rather than wedging.
 
 6. **Abort/disconnect cleanup is complete.** `abort_request` (:12784)
-   removes from `running` and `waiting`; server-side disconnect is
-   polled every 2s in `_with_sse_keepalive` and during long prefills
-   (server.py:3105+). A queued request's slot frees on disconnect —
-   verified end-to-end.
+   enqueues a deferred abort; `_do_abort_request` (:12933) then removes
+   the request from `waiting`, prefilling state, and `running` at the
+   next step boundary. Server-side disconnect is polled every 2s in
+   `_with_sse_keepalive` and during long prefills (server.py:3105+). A
+   queued request's slot frees on disconnect — verified end-to-end.
 
 7. **Admission reservations carry no TTL.** `reserve_request_admission`
    (:11882) + `lease.hold_admission`/`release` in server.py release on
