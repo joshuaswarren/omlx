@@ -26,6 +26,10 @@ import numpy as np
 
 from ..engine_core import get_mlx_executor
 from ..patches.mlx_audio_compat import ensure_qwen3_asr_audio_quantization
+from ..patches.parakeet_stage_timing import (
+    ensure_parakeet_stage_timers,
+    take_stage_times,
+)
 from .base import BaseNonStreamingEngine
 
 logger = logging.getLogger(__name__)
@@ -774,6 +778,7 @@ class STTEngine(BaseNonStreamingEngine):
         _validate_stt_processor(model_name, model)
 
         self._model = model
+        ensure_parakeet_stage_timers(model)
         logger.info(f"STT engine started: {self._model_name}")
 
     async def stop(self) -> None:
@@ -868,6 +873,7 @@ class STTEngine(BaseNonStreamingEngine):
                     gen_kwargs.update(task="saa", word_timestamps=True)
 
             result = model.generate(audio, **gen_kwargs)
+            stage_ms = take_stage_times(model)
 
             # result is typically an STTOutput dataclass with:
             # text, segments, language, total_time, etc.
@@ -900,6 +906,8 @@ class STTEngine(BaseNonStreamingEngine):
                     output["text"], output["segments"] = _speaker_turns(
                         model, output["text"], segments
                     )
+                if stage_ms:
+                    output["stage_ms"] = stage_ms
                 return output
             # Fallback for unexpected return types
             return {
@@ -926,6 +934,8 @@ class STTEngine(BaseNonStreamingEngine):
                 "STT transcribe done: model=%s, %.2fs, %d chars output",
                 self._model_name, elapsed, text_len,
             )
+            if result.get("stage_ms"):
+                logger.info("STT stage ms: %s", result["stage_ms"])
             return result
         finally:
             await self._finish_activity(activity_id)
