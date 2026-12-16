@@ -76,7 +76,7 @@ public:
     }
     if (q_offset < 0 || q_offset + q.shape(2) > k.shape(2) ||
         !((dimension_tile == 32 && (key_tile == 128 || key_tile == 256)) ||
-          (dimension_tile == 64 && (key_tile == 64 || key_tile == 128)))) {
+          (dimension_tile == 64 && (key_tile == 32 || key_tile == 64 || key_tile == 128)))) {
       return true;
     }
     return false;

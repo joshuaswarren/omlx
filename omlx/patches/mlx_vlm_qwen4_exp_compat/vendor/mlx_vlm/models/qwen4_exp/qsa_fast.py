@@ -1684,7 +1684,7 @@ def _native_sparse_gqa_attention(
             native_blocks,
             queries.shape[-1] ** -0.5,
             q_offset,
-            key_tile=64,
+            key_tile=32,
             dimension_tile=64,
         )
         if not _NATIVE_QSA_MAIN_PROVEN:

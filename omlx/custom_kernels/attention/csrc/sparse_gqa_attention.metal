@@ -22,7 +22,9 @@
   instantiate_qwen4_sparse_gqa(bfloat16, bfloat16_t, 128, 32, gqa);            \
   instantiate_qwen4_sparse_gqa(bfloat16, bfloat16_t, 256, 32, gqa);            \
   instantiate_qwen4_sparse_gqa(bfloat16, bfloat16_t, 64, 64, gqa);             \
-  instantiate_qwen4_sparse_gqa(bfloat16, bfloat16_t, 128, 64, gqa)
+  instantiate_qwen4_sparse_gqa(bfloat16, bfloat16_t, 128, 64, gqa);            \
+  instantiate_qwen4_sparse_gqa(float16, half, 32, 64, gqa);                    \
+  instantiate_qwen4_sparse_gqa(bfloat16, bfloat16_t, 32, 64, gqa)
 
 instantiate_qwen4_sparse_gqa_tiles(8);
 instantiate_qwen4_sparse_gqa_tiles(12);
