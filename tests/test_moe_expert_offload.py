@@ -1714,7 +1714,9 @@ def _make_packed_glu(seed=0, e=E, d=D, inter=INTER, bits=4, mode="mxfp4"):
     mx.random.seed(seed)
     glu = SwitchGLU(d, inter, e)
     spec = {"group_size": 32, "bits": bits, "mode": mode}
-    nn.quantize(glu, class_predicate=lambda *_: spec)
+    nn.quantize(
+        glu, class_predicate=lambda _, m: hasattr(m, "to_quantized") and spec
+    )
     return glu
 
 
