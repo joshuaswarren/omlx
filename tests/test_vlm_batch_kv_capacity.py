@@ -470,3 +470,67 @@ def test_qwen4_qsa_batch_decode_appends_in_place():
         keys, _ = batch.update_and_fetch(x, x / 4)
         assert keys.shape[2] == 600 + 4 * (step + 1)
         assert batch.keys.shape[2] == capacity
+
+
+def test_churn_evals_wait_for_the_sweep_barrier(backend, monkeypatch):
+    stock, patched = backend
+    kept = _refill_order([2, 3])
+    calls = []
+    real_eval = mx.eval
+    monkeypatch.setattr(mx, "eval", lambda *a: calls.append(a) or real_eval(*a))
+    layers = [make(patched, [300, 290, 299, 200]) for _ in range(3)]
+    calls.clear()
+    for c in layers:
+        c.filter(kept)
+    unswept = len(calls)
+    for c in layers:
+        twin = make(stock, [300, 290, 299, 200])
+        twin.filter(kept)
+        equal(twin, c)
+    # Row moves fused with a padding drop queue behind the barriers in and out.
+    layers = [make(patched, [300, 290, 299, 200]) for _ in range(3)]
+    calls.clear()
+    with capacity._sweep(layers):
+        for c in layers:
+            c.filter(kept)
+    assert unswept > len(calls) == 2
+    for c in layers:
+        twin = make(stock, [300, 290, 299, 200])
+        twin.filter(kept)
+        equal(twin, c)
+    # The same holds with no padding to drop.
+    layers = [make(patched, [300, 300, 300, 300]) for _ in range(3)]
+    calls.clear()
+    with capacity._sweep(layers):
+        for c in layers:
+            c.filter(kept)
+    assert len(calls) == 2
+    for c in layers:
+        twin = make(stock, [300, 300, 300, 300])
+        twin.filter(kept)
+        equal(twin, c)
+
+
+def test_swept_extract_keeps_the_pre_filter_row(backend):
+    stock, patched = backend
+    a, b = make(stock, [300, 290, 299, 200]), make(patched, [300, 290, 299, 200])
+    ea = a.extract(1)
+    with capacity._sweep([b]):
+        eb = b.extract(1)
+        b.filter(_refill_order([0, 2, 3]))
+    for x, y in zip(ea.state, eb.state):
+        assert mx.array_equal(x, y).item()
+    a.filter(_refill_order([0, 2, 3]))
+    equal(a, b)
+
+
+def test_swept_eval_cap_flushes_between_moves(backend, monkeypatch):
+    stock, patched = backend
+    monkeypatch.setattr(capacity, "_SWEEP_EVAL_CAP", 1)
+    a, b = make(stock, [300, 290, 299, 200]), make(patched, [300, 290, 299, 200])
+    with capacity._sweep([b]):
+        b.filter(_refill_order([1, 2, 3]))
+        b.filter(_refill_order([0, 1]))
+    for kept in ([1, 2, 3], [0, 1]):
+        a.filter(_refill_order(kept))
+    equal(a, b)

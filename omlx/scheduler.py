@@ -81,6 +81,7 @@ from .patches.mlx_lm_mtp import prompt_priming as _mtp_priming
 from .patches.mlx_lm_mtp.batch_generator import _drafter_for as _block_drafter_for
 from .patches.mlx_lm_mtp.batch_generator import interrupt_batch_timing
 from .patches.vlm_batch_kv_capacity import (
+    _sweep_state,
     allow_early_kv_growth,
     apply_batch_kv_capacity_patch,
     take_early_kv_growth,
@@ -1203,12 +1204,14 @@ def _patched_merge_caches(caches):
 
 def _eval_cache_layer(layer: Any) -> None:
     """Materialize a merged or joined layer and flush the pool of its donors."""
-    try:
-        state = layer.state
-    except (AttributeError, NotImplementedError):
-        state = None
-    if state is not None:
-        mx.eval(state)
+
+    def get_state():
+        try:
+            return layer.state
+        except (AttributeError, NotImplementedError):
+            return None
+
+    _sweep_state(get_state)
     BlockAwarePrefixCache._flush_restore_pool_if_over(_RESTORE_POOL_FLUSH_BYTES)
 
 
@@ -1288,7 +1291,9 @@ def _patched_generation_batch_filter(self, keep):
     try:
         return _original_generation_batch_filter(self, keep)
     finally:
-        self.prompt_cache = list(self.prompt_cache)
+        # A slice copy restores the plain list without re-running the
+        # per-layer _eval_cache_layer hook a second time.
+        self.prompt_cache = self.prompt_cache[:]
 
 
 GenerationBatch.filter = _patched_generation_batch_filter

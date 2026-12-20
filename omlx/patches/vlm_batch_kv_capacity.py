@@ -12,15 +12,15 @@ patched in place. Capacity layout adapted from PR #4030.
 """
 
 import weakref
+from contextlib import contextmanager
 
 import mlx.core as mx
-from mlx_lm.generate import BatchGenerator, GenerationBatch
+from mlx_lm.generate import BatchGenerator, GenerationBatch, PromptProcessingBatch
 from mlx_lm.models.cache import BatchKVCache as LMBatchKVCache
 from mlx_lm.models.cache import KVCache as LMKVCache
 from mlx_vlm.models.cache import BatchKVCache, KVCache
 
 from .kv_roll import _ladder_capacity, _roll_logical_prefix
-
 
 # A batch bank regrow copies every row, so batch banks keep twice the spare.
 # At long context that spare covers several agent turns.
@@ -45,6 +45,102 @@ def take_early_kv_growth() -> bool:
     grown = _early_growth["grown"]
     _early_growth["grown"] = False
     return grown
+
+
+# A batch filter, extract or remove calls mx.eval several times per cache
+# layer, and each call waits for the whole GPU queue. Inside a sweep the
+# evals and the writes that need them queue up and run in one pass: all
+# gathers materialize, then the bank writes run in order.
+_SWEEP = None
+_SWEEP_EVAL_CAP = _MOVE_CHUNK_BYTES
+
+
+def _sweep_eval(*arrays) -> None:
+    if _SWEEP is None:
+        mx.eval(*arrays)
+        return
+    _SWEEP["evals"].extend(arrays)
+    _SWEEP["bytes"] += sum(a.nbytes for a in arrays)
+    if _SWEEP["bytes"] >= _SWEEP_EVAL_CAP:
+        _sweep_flush()
+
+
+def _sweep_write(write, *banks) -> None:
+    if _SWEEP is None:
+        write()
+        return
+    _SWEEP["writes"].append(write)
+    _SWEEP["dirty"].update(map(id, banks))
+
+
+def _sweep_state(get_state) -> None:
+    """Queue ``mx.eval(get_state())`` to run after the pass's writes.
+
+    Scheduler churn materializes each layer's post-filter state so the lazy
+    graph does not hold old and new banks at once. Inside a sweep the states
+    read post-write nodes and materialize in one eval at the end.
+    """
+    if _SWEEP is None:
+        state = get_state()
+        if state is not None:
+            mx.eval(state)
+        return
+    _SWEEP["post"].append(get_state)
+
+
+def _sweep_flush() -> None:
+    evals, writes, post = _SWEEP["evals"], _SWEEP["writes"], _SWEEP["post"]
+    _SWEEP.update(evals=[], writes=[], post=[], bytes=0, dirty=set())
+    if evals:
+        mx.eval(evals)
+    for write in writes:
+        write()
+    states = [get() for get in post]
+    states = [state for state in states if state is not None]
+    if states:
+        mx.eval(states)
+
+
+def _sweep_guard(*banks) -> None:
+    """Apply queued writes before a read of a bank they touch."""
+    if _SWEEP is not None and not _SWEEP["dirty"].isdisjoint(map(id, banks)):
+        _sweep_flush()
+
+
+def _flat_caches(caches):
+    # The slice copy skips a scheduler _EvalEachLayer-style iteration hook.
+    for cache in (caches or ())[:]:
+        yield cache
+        yield from _flat_caches(getattr(cache, "caches", None))
+
+
+@contextmanager
+def _sweep(*cache_lists):
+    """Queue the per-layer evals of a batch churn pass into one barrier."""
+    global _SWEEP
+    if _SWEEP is not None:
+        yield
+        return
+    _SWEEP = {"evals": [], "writes": [], "post": [], "dirty": set(), "bytes": 0}
+    # The pass reads these on the host; one eval covers every layer.
+    metas = [
+        meta
+        for caches in cache_lists
+        for cache in _flat_caches(caches)
+        for meta in (
+            getattr(cache, "offset", None),
+            getattr(cache, "left_padding", None),
+            getattr(cache, "_right_padding", None),
+        )
+        if isinstance(meta, mx.array)
+    ]
+    try:
+        if metas:
+            mx.eval(metas)
+        yield
+    finally:
+        _sweep_flush()
+        _SWEEP = None
 
 
 def _logical_kv(cache):
@@ -252,13 +348,16 @@ class _CapacityMethods:
             else list(batch_indices)
         )
         self._settle_extracts()
+        _sweep_guard(self._keys, self._values)
+        padding = self.left_padding.tolist()
+        kept_padding = [padding[i] for i in kept]
         self.offset = self.offset[batch_indices]
-        self.left_padding = self.left_padding[batch_indices]
+        self.left_padding = mx.array(kept_padding, dtype=self.left_padding.dtype)
         if self._right_padding is not None and not isinstance(self, LMBatchKVCache):
             self._right_padding = self._right_padding[batch_indices]
 
         # Shift left to reduce padding
-        min_left_pad = min(self.left_padding.min().item(), self._idx) if kept else 0
+        min_left_pad = min(min(kept_padding, default=0), self._idx)
         if self._keys is not None:
             if not kept:
                 self._keys = self._keys[batch_indices]
@@ -266,8 +365,6 @@ class _CapacityMethods:
                 self._rows = None
             elif not self._move_rows(kept, min_left_pad):
                 self._compact_rows(kept, min_left_pad)
-            elif min_left_pad:
-                self._drop_left_columns(len(kept), min_left_pad)
         if min_left_pad > 0:
             self._idx -= min_left_pad
             self.left_padding -= min_left_pad
@@ -283,19 +380,41 @@ class _CapacityMethods:
         if drop * 2 >= self._logical_width() or any(src < count for _, src in moves):
             return False
         self._settle_extracts()
-        if moves:
+        _sweep_guard(self._keys, self._values)
+        keys, values = self._keys, self._values
+        if drop:
+            # Drop columns while moving rows: one gather holds every kept
+            # row's live columns, then one write and the tail clear run on it.
+            width = self._logical_width()
+            length = width - drop
+            cols = mx.arange(drop, drop + length)
+            moved_k = mx.take(keys[mx.array(kept)], cols, axis=2)
+            moved_v = mx.take(values[mx.array(kept)], cols, axis=2)
+            # A pending gather of the bank would make the scatter copy it.
+            _sweep_eval(moved_k, moved_v)
+            head = (slice(0, count), slice(None), slice(0, length))
+            tail = (slice(None), slice(None), slice(length, width))
+            _sweep_write(lambda: keys.__setitem__(head, moved_k), keys)
+            _sweep_write(lambda: values.__setitem__(head, moved_v), values)
+            # Columns past the logical width stay zero for later growth,
+            # spare rows included. A join writes a spare row up to its width.
+            _sweep_write(lambda: keys.__setitem__(tail, 0), keys)
+            _sweep_write(lambda: values.__setitem__(tail, 0), values)
+            self._width = length
+        elif moves:
             dst = mx.array([d for d, _ in moves])
             src = mx.array([s for _, s in moves])
-            moved_k, moved_v = self._keys[src], self._values[src]
+            moved_k, moved_v = keys[src], values[src]
             # A pending gather of the bank would make the scatter copy it.
-            mx.eval(moved_k, moved_v)
-            self._keys[dst] = moved_k
-            self._values[dst] = moved_v
-        self._rows = count if count < int(self._keys.shape[0]) else None
+            _sweep_eval(moved_k, moved_v)
+            _sweep_write(lambda: keys.__setitem__(dst, moved_k), keys)
+            _sweep_write(lambda: values.__setitem__(dst, moved_v), values)
+        self._rows = count if count < int(keys.shape[0]) else None
         return True
 
     def _compact_rows(self, kept, start: int) -> None:
         """Keep rows ``kept`` and drop the first ``start`` columns."""
+        _sweep_guard(self._keys, self._values)
         old_k, old_v = self.keys, self.values
         if not start and kept == list(range(int(old_k.shape[0]))):
             return
@@ -416,6 +535,7 @@ class _CapacityMethods:
         Chunks start at the end the move leaves behind, so none reads a column a write changed.
         Each chunk is evaluated before its write, or the write copies the bank.
         """
+        _sweep_guard(self._keys, self._values)
         rows = slice(live)
         per_column = sum(
             live * bank.shape[1] * bank.shape[3] * bank.itemsize
@@ -424,26 +544,21 @@ class _CapacityMethods:
         chunk = max(1, _MOVE_CHUNK_BYTES // max(1, per_column))
         starts = range(0, length, chunk)
         for start in reversed(starts) if dst > src else starts:
+            _sweep_guard(self._keys, self._values)
             end = min(start + chunk, length)
             columns = mx.arange(src + start, src + end)
             moved = [
                 mx.take(bank[rows], columns, axis=2)
                 for bank in (self._keys, self._values)
             ]
-            mx.eval(moved)
-            for bank, part in zip((self._keys, self._values), moved):
-                bank[rows, :, dst + start : dst + end] = part
+            _sweep_eval(*moved)
+            keys, values = self._keys, self._values
 
-    def _drop_left_columns(self, live: int, count: int) -> None:
-        """Drop the first ``count`` logical columns of the live rows inside the bank."""
-        width = self._logical_width()
-        length = max(0, width - count)
-        self._move_columns(live, count, 0, length)
-        # Columns past the logical width stay zero for later growth, spare rows included.
-        # A join writes a spare row only up to its own width.
-        for bank in (self._keys, self._values):
-            bank[:, :, length:width] = 0
-        self._width = length
+            def write(start=start, end=end, moved=moved, keys=keys, values=values):
+                for bank, part in zip((keys, values), moved):
+                    bank[rows, :, dst + start : dst + end] = part
+
+            _sweep_write(write, keys, values)
 
     def _extend_into_capacity(self, other, logical, max_idx: int, max_size: int):
         """Write the stock join layout straight into a ladder bank.
@@ -526,6 +641,7 @@ class _CapacityMethods:
         return cache
 
     def extract(self, idx):
+        _sweep_guard(self._keys, self._values)
         padding = self.left_padding.tolist()[idx]
         length = self._idx - padding
         row_keys = self.keys[idx : idx + 1, :, padding : self._idx, :]
@@ -565,7 +681,7 @@ class _CapacityMethods:
         pending = self.__dict__.pop("_extracts", None)
         arrays = [a for a in (ref() for ref in pending or ()) if a is not None]
         if arrays:
-            mx.eval(arrays)
+            _sweep_eval(*arrays)
 
     def _own_views(self) -> None:
         views = self.__dict__.pop("_views", None)
@@ -620,7 +736,8 @@ def _install_refill_order() -> None:
             _own_rows(self.prompt_cache)
         elif keep == sorted(keep):
             keep = _refill_order(keep)
-        return original(self, keep, *args, **kwargs)
+        with _sweep(self.prompt_cache):
+            return original(self, keep, *args, **kwargs)
 
     GenerationBatch.filter = filter
     GenerationBatch._omlx_refill_order = True
@@ -632,13 +749,43 @@ def _install_owned_extracts() -> None:
     original = BatchGenerator.extract_cache
 
     def extract_cache(self, uids):
-        results = original(self, uids)
-        _own_rows(self._prompt_batch.prompt_cache)
-        _own_rows(self._generation_batch.prompt_cache)
-        return results
+        with _sweep(
+            self._prompt_batch.prompt_cache, self._generation_batch.prompt_cache
+        ):
+            results = original(self, uids)
+            _own_rows(self._prompt_batch.prompt_cache)
+            _own_rows(self._generation_batch.prompt_cache)
+            return results
 
     BatchGenerator.extract_cache = extract_cache
     BatchGenerator._omlx_owned_extracts = True
+
+
+def _install_sweeps() -> None:
+    """Cover remove and the prefill-stage filter with the per-layer sweep."""
+    if getattr(BatchGenerator, "_omlx_sweeps", False):
+        return
+    remove = BatchGenerator.remove
+
+    def _remove_swept(self, uids, *args, **kwargs):
+        caches = (
+            [p[3] for p in self._unprocessed_sequences],
+            self._prompt_batch.prompt_cache,
+            self._generation_batch.prompt_cache,
+        )
+        with _sweep(*caches):
+            return remove(self, uids, *args, **kwargs)
+
+    BatchGenerator.remove = _remove_swept
+
+    prompt_filter = PromptProcessingBatch.filter
+
+    def _filter_swept(self, keep, *args, **kwargs):
+        with _sweep(self.prompt_cache):
+            return prompt_filter(self, keep, *args, **kwargs)
+
+    PromptProcessingBatch.filter = _filter_swept
+    BatchGenerator._omlx_sweeps = True
 
 
 def install_capacity_methods(cls) -> None:
@@ -663,4 +810,5 @@ def apply_batch_kv_capacity_patch() -> bool:
         install_capacity_methods(cls)
     _install_refill_order()
     _install_owned_extracts()
+    _install_sweeps()
     return True
