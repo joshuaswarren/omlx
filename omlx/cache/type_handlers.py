@@ -950,6 +950,11 @@ class ArraysCacheHandler(CacheTypeHandler):
             return DeepseekV41Cache.from_state(states, meta_state)
         cache = ArraysCache(size=len(states))
         for i, s in enumerate(states):
+            # The block writer stores a None slot as a (0,)-shaped tensor;
+            # restore must hand None back so the model fresh-initializes
+            # the layer instead of concatenating an empty conv state.
+            if hasattr(s, "shape") and s.shape == (0,):
+                s = None
             cache.cache[i] = s
 
         # Wrap with SizedArraysCache to provide correct size()

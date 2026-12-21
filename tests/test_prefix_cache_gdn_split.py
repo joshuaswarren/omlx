@@ -1264,3 +1264,55 @@ def test_split_tail_two_turns_back_drops_its_sidecar(tmp_path):
     finally:
         boundary.shutdown()
         ssd.close()
+
+
+def test_in_memory_boundary_uninitialized_arrays_restores_none_not_empty(tmp_path):
+    """An in-memory boundary snapshot taken while an ArraysCache layer is
+    still uninitialized stores (None, None), the block writer marks it with
+    (0,)-shaped tensors, and restore must hand None back so the model
+    fresh-initializes the layer instead of concatenating an empty conv
+    state (#6687)."""
+    cache_dir = tmp_path / "cache"
+    paged = PagedCacheManager(
+        block_size=BLOCK_SIZE,
+        max_blocks=100,
+        model_name="hybrid-model",
+        initial_blocks=100,
+    )
+    ssd = PagedSSDCacheManager(
+        cache_dir=cache_dir,
+        max_size_bytes=100 * 1024**2,
+        expected_model_name="hybrid-model",
+        expected_num_layers=2,
+        expected_block_size=BLOCK_SIZE,
+        expected_layer_cache_types=LAYER_TYPES,
+        gdn_ssd_split_enabled=True,
+    )
+    prefix = BlockAwarePrefixCache(
+        model=_HybridModel(),
+        paged_cache_manager=paged,
+        paged_ssd_cache_manager=ssd,
+        gdn_ssd_split_enabled=True,
+    )
+
+    try:
+        tokens = list(range(8))
+        boundary = _hybrid_extracted(8, 8.0)
+        boundary[1] = {**boundary[1], "state": (None, None)}
+        stored = prefix.store_cache(
+            "req",
+            tokens,
+            _hybrid_extracted(8, 8.0),
+            boundary_snapshots={8: boundary},
+        )
+        assert stored is not None and stored.num_tokens == 8
+        paged.release_for_eviction(stored.block_ids)
+
+        hit_table, remaining = prefix.fetch_cache("restore", tokens + [99])
+        assert hit_table is not None
+        assert hit_table.num_tokens == 8 and remaining == [99]
+        restored = prefix.reconstruct_cache(hit_table)
+        assert restored is not None
+        assert restored[1].cache[0] is None and restored[1].cache[1] is None
+    finally:
+        ssd.close()
