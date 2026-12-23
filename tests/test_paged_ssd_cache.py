@@ -16,6 +16,7 @@ import shutil
 import threading
 import time
 import weakref
+from collections import OrderedDict
 from pathlib import Path
 from unittest.mock import patch
 
@@ -444,6 +445,41 @@ class TestPagedSSDCacheIndex:
 
         lru_entries = index.get_lru_entries(3)
         assert len(lru_entries) == 3
+
+    def test_get_lru_entries_reads_only_requested_count(self):
+        """Size enforcement peeks one entry at a time, so the peek stays bounded."""
+        index = PagedSSDCacheIndex(max_size_bytes=1024**3)
+        for i in range(64):
+            index.add(
+                PagedSSDBlockMetadata(
+                    block_hash=f"hash_{i}_bytes_padding".encode()[:20],
+                    file_path=Path(f"/tmp/{i}.safetensors"),
+                    file_size=1024,
+                    token_count=64,
+                    created_at=time.time(),
+                    last_access=time.time(),
+                    num_layers=32,
+                )
+            )
+
+        class CountingLRU(OrderedDict):
+            def __init__(self, *args):
+                super().__init__(*args)
+                self.keys_read = 0
+
+            def __iter__(self):
+                for block_hash in OrderedDict.__iter__(self):
+                    self.keys_read += 1
+                    yield block_hash
+
+            def keys(self):
+                return self.__iter__()
+
+        index._lru = CountingLRU(index._lru)
+        lru_entries = index.get_lru_entries(1)
+
+        assert [entry.block_hash for entry in lru_entries] == [b"hash_0_bytes_padding"]
+        assert index._lru.keys_read == 1
 
     def test_evict_until_size(self):
         """Test evicting until size limit."""

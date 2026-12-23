@@ -5,12 +5,15 @@ import hashlib
 import json
 import os
 import time
+from collections import OrderedDict
 from pathlib import Path
 
 import pytest
 
 from omlx.cache.paged_ssd_cache import (
     _READABLE_CACHE_FORMAT_VERSIONS,
+    GDNCheckpointIndex,
+    GDNCheckpointMetadata,
     PagedSSDBlockMetadata,
     PagedSSDCacheManager,
     cache_signature_for,
@@ -440,6 +443,44 @@ def test_sidecar_and_main_block_share_global_lru_budget(
         assert manager._tracked_ssd_size() == 12
     finally:
         manager.close()
+
+
+def test_sidecar_lru_peek_reads_only_requested_count():
+    """The shared eviction walk peeks one sidecar at a time, so the peek stays bounded."""
+    index = GDNCheckpointIndex(max_size_bytes=1024**3)
+    for i in range(64):
+        index.add(
+            GDNCheckpointMetadata(
+                source_block_hash=f"source_{i}".encode(),
+                cache_signature_digest="signature-v1",
+                file_path=Path(f"/tmp/{i}.sidecar"),
+                file_size=1024,
+                token_count=2048,
+                model_name="model",
+                block_size=2048,
+                created_at=time.time(),
+                last_access=time.time(),
+            )
+        )
+
+    class CountingLRU(OrderedDict):
+        def __init__(self, *args):
+            super().__init__(*args)
+            self.keys_read = 0
+
+        def __iter__(self):
+            for key in OrderedDict.__iter__(self):
+                self.keys_read += 1
+                yield key
+
+        def keys(self):
+            return self.__iter__()
+
+    index._lru = CountingLRU(index._lru)
+    lru_entries = index.get_lru_entries(1)
+
+    assert [entry.source_block_hash for entry in lru_entries] == [b"source_0"]
+    assert index._lru.keys_read == 1
 
 
 def test_hot_cache_only_rejects_all_sidecar_operations(tmp_path):
