@@ -428,6 +428,98 @@ def test_withdrawal_404_body_read_failure_retains_proof(tmp_path):
     assert restored.ui_session.withdrawals[0]["cancel_token"] == token
 
 
+def test_join_request_is_sent_once_without_client_retry(tmp_path):
+    coordinator, joiner, *_ = _loopback_pair(tmp_path)
+    calls = []
+
+    def lost(url, payload, timeout):
+        calls.append((url, timeout))
+        raise TimeoutError("response lost")
+
+    joiner._http_post = lost
+    with pytest.raises(PairingRequestError, match="join request failed"):
+        joiner.ui_session.begin("coordinator:8000")
+    assert calls == [("http://coordinator:8000/api/cluster/pair/request", 10.0)]
+
+
+def test_cleanup_retry_is_poll_driven_on_a_fixed_cooldown(tmp_path):
+    _, joiner, *_ = _loopback_pair(tmp_path)
+    joiner.ui_session.begin("coordinator:8000")
+    calls = []
+
+    def offline(url, payload, timeout):
+        calls.append(url)
+        raise ConnectionRefusedError("offline")
+
+    joiner._http_post = offline
+    joiner.ui_session.cancel()
+    assert calls == ["http://coordinator:8000/api/cluster/pair/request/cancel"]
+    start = joiner._clock.now
+    for attempt in range(1, 4):
+        joiner._clock.now = start + attempt * 5 - 0.1
+        joiner.ui_session.poll()
+        assert len(calls) == attempt
+        joiner._clock.now = start + attempt * 5
+        joiner.ui_session.poll()
+        assert len(calls) == attempt + 1
+
+
+def test_cleanup_retry_sends_one_withdrawal_per_pass(tmp_path):
+    coordinator, joiner, *_ = _loopback_pair(tmp_path)
+    other = _manager(tmp_path, node_id="other", name="Other")
+    original_post = joiner._http_post
+    joiner.ui_session.begin("coordinator:8000")
+    calls = []
+
+    def offline(url, payload, timeout):
+        calls.append(url)
+        raise ConnectionRefusedError("offline")
+
+    joiner._http_post = offline
+    joiner.ui_session.cancel()
+
+    def route(url, payload, timeout):
+        if "other:8000" in url:
+            return other.handle_join_request(payload)
+        return original_post(url, payload, timeout)
+
+    joiner._http_post = route
+    joiner.ui_session.begin("other:8000")
+    joiner._http_post = offline
+    joiner.ui_session.cancel()
+    coordinator_cancel = "http://coordinator:8000/api/cluster/pair/request/cancel"
+    other_cancel = "http://other:8000/api/cluster/pair/request/cancel"
+    assert calls == [coordinator_cancel, other_cancel]
+    joiner._clock.now += 5
+    joiner.ui_session.poll()
+    assert calls == [coordinator_cancel, other_cancel, coordinator_cancel]
+    joiner._clock.now += 5
+    joiner.ui_session.poll()
+    assert calls[-1] == coordinator_cancel and len(calls) == 4
+
+
+def test_status_poll_failure_neither_backs_off_nor_clears_attempt(tmp_path):
+    coordinator, joiner, *_ = _loopback_pair(tmp_path)
+    joiner.ui_session.begin("coordinator:8000")
+
+    def unavailable(url, timeout):
+        raise URLError(TimeoutError("status lost"))
+
+    joiner._http_get = unavailable
+    first = joiner.ui_session.poll()
+    assert first["state"] == "awaiting_approval"
+    assert first["error"] == "Coordinator status is temporarily unavailable."
+    calls = []
+
+    def recovered(url, timeout):
+        calls.append(url)
+        return coordinator.join_status(joiner.node_id)
+
+    joiner._http_get = recovered
+    joiner.ui_session.poll()
+    assert calls == ["http://coordinator:8000/api/cluster/pair/status/join-node"]
+
+
 def test_forget_cleanup_preserves_approved_pairing_and_survives_restart(tmp_path):
     coordinator, joiner, *_ = _loopback_pair(tmp_path)
     shown = joiner.ui_session.begin("coordinator:8000")
