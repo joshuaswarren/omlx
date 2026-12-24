@@ -256,6 +256,7 @@ from .exceptions import (
 )
 from .model_settings import (
     ModelSettings,
+    enable_thinking_for_budget,
     forced_ct_keys,
     merge_chat_template_request_kwargs,
     specprefill_draft,
@@ -5164,12 +5165,7 @@ def _merge_chat_template_kwargs(
     # kwarg is True.  Set it before grammar compilation, which reads the
     # thinking state to build the reasoning phase.
     thinking_budget = _resolve_thinking_budget(request, request.model)
-    if (
-        thinking_budget is not None
-        and thinking_budget > 0
-        and "enable_thinking" not in merged_ct_kwargs
-    ):
-        merged_ct_kwargs["enable_thinking"] = True
+    enable_thinking_for_budget(merged_ct_kwargs, thinking_budget)
     return merged_ct_kwargs, thinking_budget
 
 
@@ -8350,12 +8346,7 @@ async def _prepare_anthropic_prompt(
     # budget is active but enable_thinking was not already set (e.g. via
     # the Anthropic thinking.type field above or model settings).
     thinking_budget = _resolve_thinking_budget(request, request.model)
-    if (
-        thinking_budget is not None
-        and thinking_budget > 0
-        and "enable_thinking" not in merged_ct_kwargs
-    ):
-        merged_ct_kwargs["enable_thinking"] = True
+    enable_thinking_for_budget(merged_ct_kwargs, thinking_budget)
 
     _apply_preserve_thinking_default(resolved_model, merged_ct_kwargs)
 
@@ -9209,12 +9200,7 @@ async def create_response(
         # Auto-set enable_thinking when a positive thinking budget is active.
         # Set it before grammar compilation, which reads the thinking state.
         thinking_budget = _resolve_thinking_budget(request, request.model)
-        if (
-            thinking_budget is not None
-            and thinking_budget > 0
-            and "enable_thinking" not in merged_ct_kwargs
-        ):
-            merged_ct_kwargs["enable_thinking"] = True
+        enable_thinking_for_budget(merged_ct_kwargs, thinking_budget)
 
         _entry = get_engine_pool().get_entry(resolved_model)
 

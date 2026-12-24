@@ -2216,6 +2216,25 @@ def merge_chat_template_request_kwargs(
     return merged
 
 
+THINKING_OFF_EFFORTS = frozenset({"none", "off", "no_think"})
+
+
+def enable_thinking_for_budget(
+    merged: "dict[str, Any]", thinking_budget: "int | None"
+) -> None:
+    """Turn thinking on for a positive budget unless ``merged`` already decides it.
+
+    An off effort decides it too: strict templates reject ``enable_thinking=True``
+    next to ``reasoning_effort="off"``.
+    """
+    if thinking_budget is None or thinking_budget <= 0 or "enable_thinking" in merged:
+        return
+    effort = merged.get("reasoning_effort")
+    if isinstance(effort, str) and effort.strip().lower() in THINKING_OFF_EFFORTS:
+        return
+    merged["enable_thinking"] = True
+
+
 def merge_chat_template_kwargs(
     settings: "ModelSettings | None",
     request_ct_kwargs: "dict[str, Any] | None" = None,
@@ -2230,6 +2249,7 @@ def merge_chat_template_kwargs(
       2. the dedicated ``enable_thinking`` / ``preserve_thinking`` toggles
       3. per-request kwargs, except keys listed in ``forced_ct_kwargs``
       4. positive thinking budget activation when ``enable_thinking`` is still unset
+         and the effort does not turn thinking off
       5. the model's preserve-thinking default when it is supported and unset
     """
     merged = merge_chat_template_request_kwargs(settings, request_ct_kwargs)
@@ -2241,12 +2261,7 @@ def merge_chat_template_kwargs(
         and settings.thinking_budget_tokens
     ):
         thinking_budget = settings.thinking_budget_tokens
-    if (
-        thinking_budget is not None
-        and thinking_budget > 0
-        and "enable_thinking" not in merged
-    ):
-        merged["enable_thinking"] = True
+    enable_thinking_for_budget(merged, thinking_budget)
 
     if (
         preserve_thinking_default is True

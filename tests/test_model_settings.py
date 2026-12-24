@@ -836,6 +836,17 @@ class TestModelSettingsManager:
         expected = {"enable_thinking": True} if not kwargs and budget == 1 else kwargs
         assert merge_chat_template_kwargs(None, kwargs, thinking_budget=budget) == expected
 
+    @pytest.mark.parametrize(
+        "effort, enables",
+        [("off", False), (" None ", False), ("no_think", False), ("low", True)],
+    )
+    def test_budget_respects_off_effort(self, effort, enables):
+        from omlx.model_settings import merge_chat_template_kwargs
+
+        kwargs = {"reasoning_effort": effort}
+        expected = {**kwargs, "enable_thinking": True} if enables else kwargs
+        assert merge_chat_template_kwargs(None, kwargs, thinking_budget=1) == expected
+
     def test_zero_thinking_budget_does_not_enable_thinking(self):
         """Zero means no thinking budget activation at template-render time."""
         from omlx.model_settings import merge_chat_template_kwargs

@@ -1726,8 +1726,47 @@ def test_anthropic_output_config_effort_reaches_template(
     assert kwargs["chat_template_kwargs"] == expected
 
 
+@pytest.mark.parametrize(
+    "effort, enable_thinking", [("off", None), ("no_think", None), ("low", True)]
+)
+@pytest.mark.parametrize(
+    "path, body",
+    [
+        ("/v1/chat/completions", {"messages": [{"role": "user", "content": "Hello"}]}),
+        (
+            "/v1/messages",
+            {"messages": [{"role": "user", "content": "Hello"}], "max_tokens": 64},
+        ),
+        ("/v1/responses", {"input": "Hello"}),
+    ],
+)
+def test_default_thinking_budget_respects_off_effort(
+    monkeypatch, path, body, effort, enable_thinking
+):
+    """A model's default budget must not turn on thinking the client turned off."""
+    kwargs = _preflight_kwargs(
+        monkeypatch,
+        path,
+        {**body, "chat_template_kwargs": {"reasoning_effort": effort}},
+        settings=ModelSettings(
+            thinking_budget_enabled=True, thinking_budget_tokens=4096
+        ),
+    )
+
+    template_kwargs = kwargs["chat_template_kwargs"]
+    assert template_kwargs["reasoning_effort"] == effort
+    assert template_kwargs.get("enable_thinking") is enable_thinking
+
+
 def _anthropic_preflight_kwargs(monkeypatch, body, model_type="qwen3_5"):
     """Return the kwargs /v1/messages hands to engine.preflight_chat."""
+    return _preflight_kwargs(
+        monkeypatch, "/v1/messages", {"max_tokens": 64, **body}, model_type
+    )
+
+
+def _preflight_kwargs(monkeypatch, path, body, model_type="qwen3_5", settings=None):
+    """Return the kwargs the route at ``path`` hands to engine.preflight_chat."""
     engine = MagicMock()
     engine.model_type = model_type
     engine.is_diffusion_model = False
@@ -1748,14 +1787,12 @@ def _anthropic_preflight_kwargs(monkeypatch, body, model_type="qwen3_5"):
     monkeypatch.setattr(srv, "get_engine_for_model", AsyncMock(return_value=engine))
     monkeypatch.setattr(srv, "resolve_model_id", lambda name: name)
     monkeypatch.setattr(srv, "validate_context_window", lambda *a, **k: None)
-    monkeypatch.setattr(srv, "get_model_settings_for_request", lambda name: None)
+    monkeypatch.setattr(srv, "get_model_settings_for_request", lambda name: settings)
     monkeypatch.setitem(
         srv.app.dependency_overrides, srv.verify_inference_api_key, lambda: True
     )
     with TestClient(srv.app, raise_server_exceptions=False) as client:
-        response = client.post(
-            "/v1/messages", json={"model": "test-model", "max_tokens": 64, **body}
-        )
+        response = client.post(path, json={"model": "test-model", **body})
     assert response.status_code == 418, response.text
     return engine.preflight_chat.call_args.kwargs
 
