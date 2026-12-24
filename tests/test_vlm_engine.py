@@ -2082,6 +2082,48 @@ class TestPrepareVisionInputs:
     @pytest.mark.skipif(not HAS_MLX, reason="MLX not available")
     @patch("mlx_vlm.utils.prepare_inputs")
     @patch("mlx_vlm.prompt_utils.apply_chat_template")
+    def test_minicpmo_audio_is_embedded_and_keys_the_prefix(
+        self, mock_vlm_act, mock_prepare
+    ):
+        engine = self._setup_engine_for_vision(model_type="minicpmo")
+        mock_vlm_act.return_value = [{"role": "user", "content": "formatted"}]
+        embeddings = mx.zeros((1, 4, 8))
+        engine._vlm_model.get_input_embeddings.return_value = SimpleNamespace(
+            inputs_embeds=embeddings,
+        )
+        messages = [{"role": "user", "content": "Transcribe this recording"}]
+
+        def prepare(features, length):
+            mock_prepare.return_value = {
+                "input_ids": mx.array([[1, 2, 3, 4]]),
+                "pixel_values": None,
+                "audio_features": features,
+                "audio_feature_lens": [[length]] if length else [[]],
+                "audio_bounds": [np.array([[1, 3]])] if length else [],
+            }
+            audio = [(np.zeros(32, dtype=np.float32), 16000)] if length else None
+            return engine._prepare_vision_inputs(messages, [], audio=audio)
+
+        features = mx.zeros((1, 80, 4))
+        tokens, embedded, _, key, start, ranges = prepare(features, 4)
+        assert embedded is embeddings
+        assert (
+            engine._vlm_model.get_input_embeddings.call_args.kwargs["audio_features"]
+            is features
+        )
+        assert key is not None and start == 0 and ranges == [(0, key)]
+        for other_features, length in [(mx.ones((1, 80, 4)), 4), (features, 3)]:
+            other = prepare(other_features, length)
+            assert other[0] == tokens
+            assert other[3] != key
+
+        engine._vlm_model.get_input_embeddings.reset_mock()
+        assert prepare(mx.zeros((0, 80, 0)), 0) == (tokens, None, None, None, 0, [])
+        engine._vlm_model.get_input_embeddings.assert_not_called()
+
+    @pytest.mark.skipif(not HAS_MLX, reason="MLX not available")
+    @patch("mlx_vlm.utils.prepare_inputs")
+    @patch("mlx_vlm.prompt_utils.apply_chat_template")
     def test_audio_none_not_passed(self, mock_vlm_act, mock_prepare):
         """When audio is None, it is not passed to prepare_inputs."""
         engine = self._setup_engine_for_vision(model_type="gemma4")
