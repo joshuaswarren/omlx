@@ -11,7 +11,9 @@ import json
 import logging
 import threading
 import time
+from collections import deque
 from pathlib import Path
+from statistics import median
 from typing import TYPE_CHECKING, Any, Dict, Optional
 
 if TYPE_CHECKING:
@@ -21,6 +23,9 @@ logger = logging.getLogger(__name__)
 
 # Interval between periodic saves of all-time stats (seconds)
 _SAVE_INTERVAL = 300
+
+# Per-request generation tok/s samples kept per model for p50 reporting
+_TPS_SAMPLE_LIMIT = 256
 
 
 class ServerMetrics:
@@ -50,6 +55,9 @@ class ServerMetrics:
         self.total_prefill_duration: float = 0.0
         self.total_generation_duration: float = 0.0
         self._per_model: Dict[str, Dict[str, Any]] = {}
+        # Recent per-request generation tok/s per model, for p50 reporting
+        # in /health. Bounded so a long session keeps a fixed window.
+        self._per_model_tps: Dict[str, deque] = {}
 
         # Preflight rejections — split by reason so operators can tell
         # "user fed an oversize prompt" (hard_limit) apart from "system
@@ -201,6 +209,12 @@ class ServerMetrics:
                 m["prefill_duration"] += prefill_duration
                 m["generation_duration"] += generation_duration
 
+                if generation_duration > 0 and completion_tokens > 0:
+                    samples = self._per_model_tps.setdefault(
+                        model_id, deque(maxlen=_TPS_SAMPLE_LIMIT)
+                    )
+                    samples.append(completion_tokens / generation_duration)
+
                 # Per-model counters (all-time)
                 if model_id not in self._alltime_per_model:
                     self._alltime_per_model[model_id] = self._new_model_counters()
@@ -343,6 +357,17 @@ class ServerMetrics:
                 uptime,
             )
 
+    def get_per_model_generation_tps_p50(self) -> Dict[str, float]:
+        """Median (p50) generation tok/s per model over the most recent
+        completed requests. Models with no completed generations are absent.
+        Thread-safe."""
+        with self._lock:
+            return {
+                model_id: round(median(samples), 2)
+                for model_id, samples in self._per_model_tps.items()
+                if samples
+            }
+
     def clear_metrics(self) -> None:
         """Clear session metrics. Thread-safe."""
         with self._lock:
@@ -350,6 +375,7 @@ class ServerMetrics:
             self.total_completion_tokens = 0
             self.total_cached_tokens = 0
             self.total_requests = 0
+            self._per_model_tps = {}
             self.total_prefill_duration = 0.0
             self.total_generation_duration = 0.0
             self._per_model.clear()
