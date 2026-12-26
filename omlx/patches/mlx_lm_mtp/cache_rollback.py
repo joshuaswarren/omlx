@@ -31,16 +31,76 @@ import sys
 import threading
 
 import mlx.core as mx
-from mlx_lm.models.cache import KVCache
+from mlx_lm.models.cache import KVCache, dynamic_roll
 
 try:
     from mlx_vlm.models import cache as vlm_cache
 except ImportError:  # Cluster ranks can run without mlx-vlm.
     vlm_cache = None
 
+from ..kv_roll import _native_roll
 from .packed_rows import SlidingBank
 
 logger = logging.getLogger(__name__)
+
+_ROLL_PREFIX_SRC = """
+    uint col = thread_position_in_grid.x;
+    uint t = thread_position_in_grid.y;
+    uint bh = thread_position_in_grid.z;
+    uint vec_d = threads_per_grid.x;
+    uint length = threads_per_grid.y;
+    uint w_in = x_shape[2];
+    uint h = x_shape[1];
+    int s = shifts[bh / h] % int(length);
+    int src = int(t) - s;
+    if (src < 0) src += int(length);
+    const device uint4* src_p = (const device uint4*)x;
+    device uint4* dst_p = (device uint4*)out;
+    dst_p[((size_t)bh * length + t) * vec_d + col] =
+        src_p[((size_t)bh * w_in + uint(src)) * vec_d + col];
+"""
+
+_roll_prefix_kernel = None
+
+
+def _roll_batch_prefix(
+    x: mx.array, rolls: list[int], roll_arr: mx.array, length: int
+) -> mx.array:
+    global _roll_prefix_kernel
+    max_shift = max(rolls)
+    rolled = _native_roll(x, roll_arr[:, None], length, 2, max_shift)
+    if rolled is not None:
+        return rolled[..., :length, :] if length < rolled.shape[2] else rolled
+    if (
+        mx.default_device() == mx.gpu
+        and x.ndim == 4
+        and length > 0
+        and x.shape[0] > 0
+        and x.shape[1] > 0
+        and x.shape[3] > 0
+        and (x.shape[3] * x.itemsize) % 16 == 0
+    ):
+        if _roll_prefix_kernel is None:
+            _roll_prefix_kernel = mx.fast.metal_kernel(
+                name="omlx_roll_batch_prefix_u4",
+                input_names=["x", "shifts"],
+                output_names=["out"],
+                source=_ROLL_PREFIX_SRC,
+            )
+        b, h, _, d = x.shape
+        vec_d = (d * x.itemsize) // 16
+        tg_x = min(vec_d, 32)
+        tg_y = min(length, 256 // tg_x)
+        return _roll_prefix_kernel(
+            inputs=[x, roll_arr.astype(mx.int32)],
+            grid=(vec_d, length, b * h),
+            threadgroup=(tg_x, tg_y, 1),
+            output_shapes=[(b, h, length, d)],
+            output_dtypes=[x.dtype],
+        )[0]
+    prefix = x[..., :length, :] if length < x.shape[2] else x
+    return dynamic_roll(prefix, roll_arr[:, None], axis=2)
+
 
 # Invariant: a banked cache holds none of these, so an outside read restores them.
 _BANKED_FIELDS = (
@@ -105,7 +165,7 @@ def stage_functional_rotating_update(
         if hasattr(self, field)
     )
     snap = {field: getattr(self, field) for field in fields}
-    self._mtp_undo = (snap, keys, values, decode_consistent)
+    self._mtp_undo = (snap, keys, values, decode_consistent, False)
 
 
 def _wrap_rotating(cls, fields, grow_in_place=False, per_row=False) -> None:
@@ -163,23 +223,31 @@ def _wrap_rotating(cls, fields, grow_in_place=False, per_row=False) -> None:
             return write_block_in_place(self, keys, values)
         chained = decode_consistent and armed and existing is not None and existing[3]
         if chained:
-            snap, old_keys, old_values, _ = existing
+            snap, old_keys, old_values, _, _ = existing
             self._mtp_undo = (
                 snap,
                 mx.concatenate([old_keys, keys], axis=2),
                 mx.concatenate([old_values, values], axis=2),
                 True,
+                False,
             )
         elif armed and steps >= 1:
+            can_slice_trim = (
+                not decode_consistent
+                and steps > 1
+                and getattr(self, "_lengths", None) is None
+            )
             snap = {}
             for f in fields:
                 v = getattr(self, f)
-                if isinstance(v, mx.array):
-                    # Detach: += / setitem mutate the same wrapper object,
-                    # so a plain reference would see the post-update value.
-                    v = v + 0
+                if isinstance(v, mx.array) and (
+                    decode_consistent or steps == 1 or f not in ("keys", "values")
+                ):
+                    # Detach the wrapper without copying so in-place += / setitem
+                    # on the live cache cannot mutate the stashed reference.
+                    v = mx.stop_gradient(v)
                 snap[f] = v
-            self._mtp_undo = (snap, keys, values, decode_consistent)
+            self._mtp_undo = (snap, keys, values, decode_consistent, can_slice_trim)
         else:
             self._mtp_undo = None
         return orig_update(self, keys, values)
@@ -203,12 +271,25 @@ def _wrap_rotating(cls, fields, grow_in_place=False, per_row=False) -> None:
         self._mtp_undo = None
         if undo is None:
             return 0
-        snap, keys, values, decode_consistent = undo
+        snap, keys, values, decode_consistent, can_slice_trim = undo
         k = keys.shape[2] - n
         if k < 0:
             return 0
+        if can_slice_trim and k > 1 and n >= 0:
+            if n > 0:
+                self.keys = self.keys[..., :-n, :]
+                self.values = self.values[..., :-n, :]
+                self._idx -= n
+                if per_row:
+                    self.offset = self.offset - n
+                    self._offset -= n
+                    self.keys = mx.depends(self.keys, (self.left_padding, self.offset))
+                else:
+                    self.offset -= n
+            return n
         for f, v in snap.items():
             setattr(self, f, v)
+        snap.clear()
         if k > 0:
             # A decode-consistent verify must also leave the committed cache
             # in the same physical ring layout as k ordinary M=1 updates.
@@ -232,11 +313,26 @@ def _wrap_rotating(cls, fields, grow_in_place=False, per_row=False) -> None:
         if undo is None or undo[3]:
             return 0
         self._mtp_undo = None
-        snap, keys, values, _ = undo
+        snap, keys, values, _, can_slice_trim = undo
         keep = [keys.shape[2] - n for n in counts]
         longest = max(keep)
+        drop = keys.shape[2] - longest
+        slice_trim = can_slice_trim and longest > 1 and drop >= 0
+        if slice_trim:
+            rolls = [longest - k for k in keep]
+            roll_arr = mx.array(rolls, dtype=self.offset.dtype)
+            length = self.keys.shape[2] - drop
+            self.keys = _roll_batch_prefix(self.keys, rolls, roll_arr, length)
+            self.values = _roll_batch_prefix(self.values, rolls, roll_arr, length)
+            self.left_padding = self.left_padding + roll_arr
+            self.offset = self.offset - (drop + roll_arr)
+            self._offset -= drop
+            self._idx -= drop
+            self.keys = mx.depends(self.keys, (self.left_padding, self.offset))
+            return max(counts)
         for f, v in snap.items():
             setattr(self, f, v)
+        snap.clear()
         orig_update(self, keys[..., :longest, :], values[..., :longest, :])
         # Invariant: left_padding masks a rolled tail, or the next update trims it.
         self._lengths = self.offset - mx.array([longest - k for k in keep])

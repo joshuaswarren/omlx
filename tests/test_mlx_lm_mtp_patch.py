@@ -3002,6 +3002,340 @@ class TestRotatingCacheMtpUndo:
             assert cache.trim(2) == ref.trim(2) == 2
         assert cache.keys.shape[2] == cache.step
 
+    @staticmethod
+    def _assert_cache_state_equal(cache, ref):
+        if cache.keys is None:
+            assert ref.keys is None and cache.values is None and ref.values is None
+        else:
+            mx.eval(cache.keys, cache.values, ref.keys, ref.values)
+            assert cache.keys.shape == ref.keys.shape
+            assert cache.values.shape == ref.values.shape
+            assert mx.array_equal(cache.keys, ref.keys).item()
+            assert mx.array_equal(cache.values, ref.values).item()
+        assert (cache.max_size, cache._idx) == (ref.max_size, ref._idx)
+        if hasattr(cache.offset, "tolist"):
+            mx.eval(cache.offset, ref.offset, cache.left_padding, ref.left_padding)
+            assert cache.offset.tolist() == ref.offset.tolist()
+            assert cache.left_padding.tolist() == ref.left_padding.tolist()
+            assert (cache._offset, cache.rotated) == (ref._offset, ref.rotated)
+        else:
+            assert cache.offset == ref.offset
+
+    @pytest.mark.parametrize(
+        "prefill", [0, 7, 12], ids=["empty", "crossing", "rotated"]
+    )
+    @pytest.mark.parametrize("trim_n", [0, 1, 4, 7, 8, 9])
+    @pytest.mark.parametrize(
+        "factory_name",
+        [
+            "lm_rot",
+            "lm_rot_keep2",
+            "prefill_ready",
+            "vlm_rot",
+            "lm_batch",
+            "vlm_batch",
+        ],
+    )
+    def test_slice_trim_matches_reference_across_counts_and_layouts(
+        self, factory_name, prefill, trim_n, monkeypatch
+    ):
+        from omlx.cache._rotating_subclass import PrefillReadyRotatingKVCache
+
+        cache_rollback.apply()
+        factories = {
+            "lm_rot": lambda: RotatingKVCache(max_size=8),
+            "lm_rot_keep2": lambda: RotatingKVCache(max_size=8, keep=2),
+            "prefill_ready": lambda: PrefillReadyRotatingKVCache(max_size=8),
+            "vlm_rot": lambda: vlm_cache.RotatingKVCache(max_size=8),
+            "lm_batch": lambda: BatchRotatingKVCache(8, [0, 2]),
+            "vlm_batch": lambda: vlm_cache.BatchRotatingKVCache(8, [0, 2]),
+        }
+        batch = 2 if "batch" in factory_name else 1
+        cache = factories[factory_name]()
+        ref = factories[factory_name]()
+        for i in range(prefill):
+            k = mx.full((batch, 2, 1, 4), float(i + 1))
+            v = mx.full((batch, 2, 1, 4), float(-(i + 1)))
+            cache.update_and_fetch(k, v)
+            ref.update_and_fetch(k, v)
+        if cache.keys is not None:
+            mx.eval(cache.keys, cache.values, ref.keys, ref.values)
+
+        verify_steps = 9
+        verify_k = mx.broadcast_to(
+            mx.arange(100, 100 + verify_steps, dtype=mx.float32).reshape(
+                1, 1, verify_steps, 1
+            ),
+            (batch, 2, verify_steps, 4),
+        )
+        verify_v = -verify_k
+
+        concat_calls = 0
+        orig_concat = cache._update_concat
+
+        def counting_concat(k, v):
+            nonlocal concat_calls
+            concat_calls += 1
+            return orig_concat(k, v)
+
+        monkeypatch.setattr(cache, "_update_concat", counting_concat)
+        cache_rollback.set_undo_armed(True)
+        try:
+            cache.update_and_fetch(verify_k, verify_v)
+        finally:
+            cache_rollback.set_undo_armed(False)
+        mx.eval(cache.keys, cache.values)
+        assert concat_calls == 1
+
+        assert cache.trim(trim_n) == trim_n
+        keep = verify_steps - trim_n
+        if keep > 0:
+            ref.update_and_fetch(verify_k[..., :keep, :], verify_v[..., :keep, :])
+        self._assert_cache_state_equal(cache, ref)
+        if keep > 1:
+            assert concat_calls == 1
+
+        nxt_k = mx.full((batch, 2, 1, 4), 500.0)
+        nxt_v = mx.full((batch, 2, 1, 4), -500.0)
+        ck, cv = cache.update_and_fetch(nxt_k, nxt_v)
+        rk, rv = ref.update_and_fetch(nxt_k, nxt_v)
+        mx.eval(ck, cv, rk, rv)
+        assert mx.array_equal(ck, rk).item()
+        assert mx.array_equal(cv, rv).item()
+        self._assert_cache_state_equal(cache, ref)
+
+        follow_k = mx.full((batch, 2, 4, 4), 700.0)
+        follow_v = mx.full((batch, 2, 4, 4), -700.0)
+        ck2, cv2 = cache.update_and_fetch(follow_k, follow_v)
+        rk2, rv2 = ref.update_and_fetch(follow_k, follow_v)
+        mx.eval(ck2, cv2, rk2, rv2)
+        assert mx.array_equal(ck2, rk2).item()
+        assert mx.array_equal(cv2, rv2).item()
+        self._assert_cache_state_equal(cache, ref)
+
+    @pytest.mark.parametrize(
+        "cache_cls,mode,drops",
+        [
+            (cls, mode, drops)
+            for cls in (BatchRotatingKVCache, vlm_cache.BatchRotatingKVCache)
+            for mode in ("wrapped", "unfilled", "empty", "right_padded")
+            for drops in ([0, 8, 3], [5, 2, 8], [8, 9, 8])
+            if not (
+                cls is BatchRotatingKVCache
+                and mode == "right_padded"
+                and max(9 - n for n in drops) == 1
+            )
+        ],
+    )
+    def test_trim_rows_slices_without_concat_replay(
+        self, cache_cls, mode, drops, monkeypatch
+    ):
+        cache_rollback.apply()
+        window = 16 if mode == "wrapped" else 64
+        left_pad = [0, 2, 5]
+
+        def build():
+            c = cache_cls(window, list(left_pad))
+            if mode == "empty":
+                return c
+            if mode == "right_padded":
+                k0 = mx.arange(3 * 2 * 10 * 4, dtype=mx.float32).reshape(3, 2, 10, 4)
+                c.prepare(lengths=[10, 8, 6], right_padding=[0, 2, 4])
+                c.update_and_fetch(k0, -k0)
+                return c
+            prefill = 20 if mode == "wrapped" else 10
+            for i in range(prefill):
+                k = mx.full((3, 2, 1, 4), float(i + 1))
+                c.update_and_fetch(k, -k)
+            return c
+
+        cache = build()
+        ref = build()
+        if cache.keys is not None:
+            mx.eval(cache.keys, cache.values, ref.keys, ref.values)
+
+        verify_steps = 9
+        verify_k = (
+            mx.arange(3 * 2 * verify_steps * 4, dtype=mx.float32).reshape(
+                3, 2, verify_steps, 4
+            )
+            + 1000.0
+        )
+        verify_v = -verify_k
+
+        concat_calls = 0
+        orig_concat = cache._update_concat
+
+        def counting_concat(k, v):
+            nonlocal concat_calls
+            concat_calls += 1
+            return orig_concat(k, v)
+
+        monkeypatch.setattr(cache, "_update_concat", counting_concat)
+        cache_rollback.set_undo_armed(True)
+        try:
+            cache.update_and_fetch(verify_k, verify_v)
+        finally:
+            cache_rollback.set_undo_armed(False)
+        mx.eval(cache.keys, cache.values)
+        assert concat_calls == 1
+
+        assert cache.trim_rows(drops) == max(drops)
+
+        keep = [verify_steps - n for n in drops]
+        longest = max(keep)
+        ref.update_and_fetch(verify_k[..., :longest, :], verify_v[..., :longest, :])
+        ref._lengths = ref.offset - mx.array([longest - k for k in keep])
+        ref.finalize()
+        self._assert_cache_state_equal(cache, ref)
+
+        if mode != "right_padded" and longest > 1:
+            assert concat_calls == 1
+
+        nxt = mx.full((3, 2, 1, 4), 9999.0)
+        ck, cv = cache.update_and_fetch(nxt, -nxt)
+        rk, rv = ref.update_and_fetch(nxt, -nxt)
+        mx.eval(ck, cv, rk, rv)
+        assert mx.array_equal(ck, rk).item()
+        assert mx.array_equal(cv, rv).item()
+        self._assert_cache_state_equal(cache, ref)
+
+    @pytest.mark.parametrize("trim_n", [0, 2, 4, 5])
+    @pytest.mark.parametrize(
+        "factory_name",
+        ["lm_rot", "vlm_rot", "lm_batch", "vlm_batch"],
+    )
+    def test_chained_decode_consistent_detach_isolates_snapshot(
+        self, factory_name, trim_n
+    ):
+        cache_rollback.apply()
+        factories = {
+            "lm_rot": lambda: RotatingKVCache(max_size=8),
+            "vlm_rot": lambda: vlm_cache.RotatingKVCache(max_size=8),
+            "lm_batch": lambda: BatchRotatingKVCache(8, [0, 1]),
+            "vlm_batch": lambda: vlm_cache.BatchRotatingKVCache(8, [0, 1]),
+        }
+        batch = 2 if "batch" in factory_name else 1
+        cache = factories[factory_name]()
+        ref = factories[factory_name]()
+        for i in range(12):
+            k = mx.full((batch, 2, 1, 4), float(i + 1))
+            cache.update_and_fetch(k, -k)
+            ref.update_and_fetch(k, -k)
+        mx.eval(cache.keys, cache.values, ref.keys, ref.values)
+
+        steps = 5
+        step_ks = [mx.full((batch, 2, 1, 4), float(200 + s)) for s in range(steps)]
+        cache_rollback.set_undo_armed(True)
+        try:
+            for sk in step_ks:
+                ck, cv = cache.update_and_fetch(sk, -sk)
+                mx.eval(ck, cv)
+        finally:
+            cache_rollback.set_undo_armed(False)
+
+        assert cache.trim(trim_n) == trim_n
+        for sk in step_ks[: steps - trim_n]:
+            ref.update_and_fetch(sk, -sk)
+        self._assert_cache_state_equal(cache, ref)
+
+        nxt = mx.full((batch, 2, 1, 4), 888.0)
+        ck, cv = cache.update_and_fetch(nxt, -nxt)
+        rk, rv = ref.update_and_fetch(nxt, -nxt)
+        mx.eval(ck, cv, rk, rv)
+        assert mx.array_equal(ck, rk).item()
+        assert mx.array_equal(cv, rv).item()
+        self._assert_cache_state_equal(cache, ref)
+
+    @pytest.mark.parametrize(
+        "factory_name",
+        ["lm_rot", "vlm_rot", "lm_batch", "vlm_batch"],
+    )
+    def test_armed_snapshot_detaches_without_copying_window(self, factory_name):
+        cache_rollback.apply()
+        factories = {
+            "lm_rot": lambda: RotatingKVCache(max_size=256),
+            "vlm_rot": lambda: vlm_cache.RotatingKVCache(max_size=256),
+            "lm_batch": lambda: BatchRotatingKVCache(256, [0, 0]),
+            "vlm_batch": lambda: vlm_cache.BatchRotatingKVCache(256, [0, 0]),
+        }
+        batch = 2 if "batch" in factory_name else 1
+        cache = factories[factory_name]()
+        base_k = mx.random.normal((batch, 4, 256, 64)).astype(mx.bfloat16)
+        base_v = mx.random.normal((batch, 4, 256, 64)).astype(mx.bfloat16)
+        cache.update_and_fetch(base_k, base_v)
+        mx.eval(cache.keys, cache.values)
+        if hasattr(cache, "left_padding"):
+            mx.eval(cache.offset, cache.left_padding)
+
+        verify_k = mx.random.normal((batch, 4, 8, 64)).astype(mx.bfloat16)
+        verify_v = mx.random.normal((batch, 4, 8, 64)).astype(mx.bfloat16)
+        mx.eval(verify_k, verify_v)
+
+        cache_rollback.set_undo_armed(True)
+        try:
+            cache.update_and_fetch(verify_k, verify_v)
+        finally:
+            cache_rollback.set_undo_armed(False)
+        mx.eval(cache.keys, cache.values)
+
+        snap = cache._mtp_undo[0]
+        if mx.metal.is_available():
+            mem_before = mx.get_active_memory()
+            mx.eval(snap["keys"], snap["values"])
+            mem_after = mx.get_active_memory()
+            assert mem_after - mem_before <= 0
+
+        assert mx.array_equal(snap["keys"], base_k).item()
+        assert mx.array_equal(snap["values"], base_v).item()
+        assert cache.trim(4) == 4
+        mx.eval(cache.keys, cache.values)
+        assert cache.keys.shape[2] == 256 - 1 + 4
+        assert mx.array_equal(cache.keys[..., -4:, :], verify_k[..., :4, :]).item()
+        assert mx.array_equal(cache.values[..., -4:, :], verify_v[..., :4, :]).item()
+
+    @pytest.mark.parametrize("dtype", [mx.bfloat16, mx.float16, mx.float32])
+    @pytest.mark.parametrize("head_dim", [4, 64])
+    @pytest.mark.parametrize("drops", [[0, 6, 3, 5], [2, 6, 3, 5]])
+    def test_trim_rows_roll_prefix_matches_dynamic_roll_across_dtypes_and_dims(
+        self, dtype, head_dim, drops
+    ):
+        cache_rollback.apply()
+        window = 32
+        left_pad = [0, 2, 5, 1]
+        cache = BatchRotatingKVCache(window, list(left_pad))
+        ref = BatchRotatingKVCache(window, list(left_pad))
+        base_k = mx.random.normal((4, 2, window + 4, head_dim)).astype(dtype)
+        base_v = mx.random.normal((4, 2, window + 4, head_dim)).astype(dtype)
+        mx.eval(base_k, base_v)
+        for c in (cache, ref):
+            c.update_and_fetch(base_k[..., :window, :], base_v[..., :window, :])
+            for i in range(4):
+                c.update_and_fetch(
+                    base_k[..., window + i : window + i + 1, :],
+                    base_v[..., window + i : window + i + 1, :],
+                )
+        mx.eval(cache.keys, cache.values, ref.keys, ref.values)
+
+        verify_k = mx.random.normal((4, 2, 8, head_dim)).astype(dtype)
+        verify_v = mx.random.normal((4, 2, 8, head_dim)).astype(dtype)
+        mx.eval(verify_k, verify_v)
+
+        cache_rollback.set_undo_armed(True)
+        try:
+            cache.update_and_fetch(verify_k, verify_v)
+        finally:
+            cache_rollback.set_undo_armed(False)
+        mx.eval(cache.keys, cache.values)
+
+        assert cache.trim_rows(drops) == max(drops)
+        keep = [8 - n for n in drops]
+        longest = max(keep)
+        ref.update_and_fetch(verify_k[..., :longest, :], verify_v[..., :longest, :])
+        ref._lengths = ref.offset - mx.array([longest - k for k in keep])
+        ref.finalize()
+        self._assert_cache_state_equal(cache, ref)
+
 
 class TestReversiblePerformancePark:
     """Performance parking must be scoped and reversible for one sequence.
