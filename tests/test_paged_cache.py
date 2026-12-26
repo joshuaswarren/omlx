@@ -1000,8 +1000,10 @@ class TestPagedCacheManager:
         return block.block_hash
 
     @staticmethod
-    def _register_tail(manager, parent_hash, tokens, hot=True):
-        tail_hash = compute_block_hash(parent_hash, tokens, model_name="test-model")
+    def _register_tail(manager, parent_hash, tokens, hot=True, extra_keys=None):
+        tail_hash = compute_block_hash(
+            parent_hash, tokens, extra_keys=extra_keys, model_name="test-model"
+        )
         if hot:
             block = manager.allocate_block()
             block.block_hash = tail_hash
@@ -1066,6 +1068,32 @@ class TestPagedCacheManager:
         half = _TAIL_INDEX_PER_PARENT // 2
         assert len(tails) == _TAIL_INDEX_PER_PARENT + half
         assert [h for h in tails if manager.is_shared_tail(h)] == shared[-half:]
+
+    def test_find_shared_prefix_distinguishes_same_length_salted_tails(self):
+        manager = PagedCacheManager(
+            block_size=8, max_blocks=100, model_name="test-model", initial_blocks=100
+        )
+        parent = self._register_full(manager, None, list(range(8)))
+        short = self._register_tail(manager, parent, [8, 9], extra_keys=("first",))
+        first = self._register_tail(
+            manager, parent, [8, 9, 10, 11], extra_keys=("first",)
+        )
+        second = self._register_tail(
+            manager, parent, [8, 9, 10, 11], extra_keys=("second",)
+        )
+        self._register_tail(manager, parent, [8, 9, 10, 13], extra_keys=("second",))
+
+        tokens = list(range(13))
+        for ranges, tail, remaining in [
+            ([(8, ("first",))], first, [12]),
+            ([(8, ("first",)), (10, ("second",))], second, [12]),
+            ([(8, ("first",)), (10, ("unseen",))], short, [10, 11, 12]),
+        ]:
+            _, hashes, suffix = manager.find_shared_prefix(
+                tokens, extra_key_ranges=ranges
+            )
+            assert hashes == [parent, tail]
+            assert suffix == remaining
 
     def test_tail_index_evicts_least_recently_used_parent(self, monkeypatch):
         manager = PagedCacheManager(

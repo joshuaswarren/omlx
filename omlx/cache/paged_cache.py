@@ -1232,11 +1232,11 @@ class PagedCacheManager(CacheManager):
         if not tails:
             return None
         remaining = len(token_ids) - start
-        for tail_hash, length in sorted(tails.items(), key=lambda kv: -kv[1]):
+        for length in sorted(set(tails.values()), reverse=True):
             if length > remaining:
                 continue
             end = start + length
-            expected = compute_block_hash(
+            tail_hash = compute_block_hash(
                 parent_hash,
                 token_ids[start:end],
                 extra_keys=resolve_block_extra_keys(
@@ -1248,7 +1248,7 @@ class PagedCacheManager(CacheManager):
                 model_name=self.model_name,
                 cache_revision=self.cache_revision,
             )
-            if expected != tail_hash:
+            if tails.get(tail_hash) != length:
                 continue
             block = self.cached_block_hash_to_block.get_block(tail_hash)
             if block is None:
