@@ -196,6 +196,7 @@ from .api.decisions import (
     to_systemone,
 )
 from .api.decisions_models import DecisionRequest
+from .api.shared_models import get_unix_timestamp
 from .api.systemone_models import SystemOneRequest
 from .api.thinking import (
     ThinkingParser,
@@ -7107,17 +7108,26 @@ async def stream_chat_completion(
     # it); otherwise mint one for direct/non-streaming callers.
     response_id = response_id or f"chatcmpl-{uuid.uuid4().hex[:8]}"
 
-    # First chunk with role
-    first_chunk = ChatCompletionChunk(
+    delta = ChatCompletionChunkDelta(role="assistant")
+    choice = ChatCompletionChunkChoice(delta=delta)
+    text_chunk = ChatCompletionChunk(
         id=response_id,
         model=request.model,
-        choices=[
-            ChatCompletionChunkChoice(
-                delta=ChatCompletionChunkDelta(role="assistant"),
-            )
-        ],
+        choices=[choice],
     )
-    yield f"data: {first_chunk.model_dump_json(exclude_none=True)}\n\n"
+    yield f"data: {text_chunk.model_dump_json(exclude_none=True)}\n\n"
+    delta.role = None
+
+    def text_delta_event(
+        *, content: str | None = None, reasoning_content: str | None = None
+    ) -> str:
+        delta.content = content
+        delta.reasoning_content = reasoning_content
+        choice.logprobs = take_logprobs()
+        text_chunk.created = get_unix_timestamp()
+        event = f"data: {text_chunk.model_dump_json(exclude_none=True)}\n\n"
+        mark_visible_delta()
+        return event
 
     # Stream content token-by-token. When tools are present, a
     # ToolCallStreamFilter suppresses known tool-call control markup so
@@ -7211,26 +7221,9 @@ async def stream_chat_completion(
                         # content-channel calls take precedence, so they cannot
                         # be streamed safely before the turn finishes.
                         thinking_filter.take_completed_envelopes()
-                    chunk = ChatCompletionChunk(
-                        id=response_id,
-                        model=request.model,
-                        choices=[
-                            ChatCompletionChunkChoice(
-                                delta=ChatCompletionChunkDelta(
-                                    reasoning_content=thinking_delta
-                                ),
-                                finish_reason=None,
-                            )
-                        ],
-                    )
                     if thinking_delta:
                         accumulated_reasoning += thinking_delta
-                        chunk.choices[0].logprobs = take_logprobs()
-                        event = (
-                            f"data: {chunk.model_dump_json(exclude_none=True)}\n\n"
-                        )
-                        mark_visible_delta()
-                        yield event
+                        yield text_delta_event(reasoning_content=thinking_delta)
 
                 # Emit content delta — filter out tool-call markup when
                 # tools are present so clients see clean streamed text.
@@ -7261,31 +7254,11 @@ async def stream_chat_completion(
                             tool_filter.take_ordered_segments()
                             tool_filter.take_completed_envelopes()
                     if not ordered_segments and content_delta:
-                        ordered_segments = [
-                            ToolCallStreamSegment("content", content_delta)
-                        ]
+                        yield text_delta_event(content=content_delta)
 
                     for segment in ordered_segments:
                         if segment.kind == "content":
-                            chunk = ChatCompletionChunk(
-                                id=response_id,
-                                model=request.model,
-                                choices=[
-                                    ChatCompletionChunkChoice(
-                                        delta=ChatCompletionChunkDelta(
-                                            content=segment.text
-                                        ),
-                                        logprobs=take_logprobs(),
-                                        finish_reason=None,
-                                    )
-                                ],
-                            )
-                            event = (
-                                f"data: {chunk.model_dump_json(exclude_none=True)}"
-                                "\n\n"
-                            )
-                            mark_visible_delta()
-                            yield event
+                            yield text_delta_event(content=segment.text)
                             continue
 
                         if segment.kind != "envelope":

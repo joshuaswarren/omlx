@@ -10,12 +10,14 @@ import json
 import logging
 import threading
 from dataclasses import dataclass, field
+from types import SimpleNamespace
 from typing import Any, AsyncIterator, Dict, List, Optional
 
 import pytest
 
 from omlx.api.responses_models import ResponsesRequest
 from omlx.engine.base import BaseEngine
+from omlx.request import TokenLogprob
 from omlx.server import stream_responses_api
 from omlx.server_metrics import ServerMetrics
 
@@ -35,6 +37,7 @@ class MockGenerationOutput:
     cached_tokens: int = 0
     generated_at: Optional[float] = None
     first_token_at: Optional[float] = None
+    logprobs: list[TokenLogprob] | None = None
 
 
 class MockTokenizer:
@@ -2319,6 +2322,63 @@ class TestStreamingHelperFunctions:
             [same_semantics, repeated],
         )
         assert [call.id for call in merged] == ["call_early", "call_terminal_2"]
+
+    @pytest.mark.asyncio
+    async def test_chat_text_delta_wire_format(self, monkeypatch):
+        from omlx.api import shared_models
+        from omlx.api.openai_models import ChatCompletionRequest
+        from omlx.server import stream_chat_completion
+
+        timestamps = iter(range(100, 105))
+        monkeypatch.setattr(
+            shared_models, "time", SimpleNamespace(time=lambda: next(timestamps))
+        )
+        engine = MockBaseEngine()
+        reasoning = "<think>café\n"
+        content = '</think>"yes"'
+        engine.set_stream_outputs(
+            [
+                MockGenerationOutput(
+                    new_text=reasoning,
+                    completion_tokens=1,
+                    logprobs=[TokenLogprob(42, "café", [99, 97, 102, 195, 169], -0.5)],
+                ),
+                MockGenerationOutput(new_text=content, completion_tokens=2),
+                MockGenerationOutput(
+                    new_text=" ☕",
+                    text=reasoning + content + " ☕",
+                    completion_tokens=3,
+                    finished=True,
+                    finish_reason="stop",
+                ),
+            ]
+        )
+        messages = [{"role": "user", "content": "Tea?"}]
+        request = ChatCompletionRequest(
+            model="test-model", messages=messages, stream=True, logprobs=True
+        )
+        events = [
+            event
+            async for event in stream_chat_completion(
+                engine, messages, request, response_id="chatcmpl-test"
+            )
+        ]
+        prefix = 'data: {"id":"chatcmpl-test","object":"chat.completion.chunk",'
+        assert events == [
+            prefix + '"created":100,"model":"test-model","choices":'
+            '[{"index":0,"delta":{"role":"assistant"}}]}\n\n',
+            prefix + '"created":101,"model":"test-model","choices":'
+            '[{"index":0,"delta":{"reasoning_content":"café\\n"},"logprobs":'
+            '{"content":[{"token":"café","logprob":-0.5,"bytes":[99,97,102,195,169],'
+            '"top_logprobs":[]}]}}]}\n\n',
+            prefix + '"created":102,"model":"test-model","choices":'
+            '[{"index":0,"delta":{"content":"\\"yes\\""}}]}\n\n',
+            prefix + '"created":103,"model":"test-model","choices":'
+            '[{"index":0,"delta":{"content":" ☕"}}]}\n\n',
+            prefix + '"created":104,"model":"test-model","choices":'
+            '[{"index":0,"delta":{},"finish_reason":"stop"}]}\n\n',
+            "data: [DONE]\n\n",
+        ]
 
     @pytest.mark.asyncio
     async def test_chat_usage_separates_model_and_visible_ttft_exactly(
