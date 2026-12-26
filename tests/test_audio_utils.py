@@ -79,6 +79,22 @@ class TestAudioToWavBytes:
             assert wf.getnchannels() == 2
             assert wf.getnframes() == 6
 
+    def test_strided_readonly_stereo_preserves_pcm_sample_order(self):
+        audio = np.array(
+            [[2, 9, -0.25, 9, 0, 9], [-2, 9, 0.5, 9, 1, 9]],
+            dtype=np.float32,
+        )[:, ::2]
+        audio.setflags(write=False)
+
+        data = audio_to_wav_bytes(audio, 48000)
+
+        with wave.open(io.BytesIO(data), "rb") as wf:
+            assert (wf.getnchannels(), wf.getsampwidth(), wf.getnframes()) == (2, 2, 3)
+            assert wf.readframes(3) == (
+                b"\xff\x7f\x01\x80\x01\xe0\xff\x3f\x00\x00\xff\x7f"
+            )
+        np.testing.assert_array_equal(audio, [[2, -0.25, 0], [-2, 0.5, 1]])
+
     def test_empty_stereo_writes_empty_wav(self):
         wav = audio_to_wav_bytes(np.zeros((0, 2), dtype=np.float32), 48000)
         with wave.open(io.BytesIO(wav), "rb") as wf:
