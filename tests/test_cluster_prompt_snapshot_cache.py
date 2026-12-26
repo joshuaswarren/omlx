@@ -3,6 +3,7 @@
 one linear chain of slabs, and stay consistent across ranks that see the same
 requests."""
 
+import hashlib
 import json
 
 import mlx.core as mx
@@ -17,6 +18,12 @@ from omlx.patches.deepseek_v4.cache_extras import PoolingCache
 
 MODEL = ("model-path", None, None)
 STEP = 2048
+
+
+def _snapshot_file(directory, tokens):
+    payload = b"".join(token.to_bytes(8, "little", signed=True) for token in tokens)
+    key = hashlib.sha256(repr(MODEL).encode() + b"\0" + payload).hexdigest()
+    return directory / f"{key}.safetensors"
 
 
 def _kv(layers=1, steps=2):
@@ -165,8 +172,7 @@ def test_a_hole_in_the_chain_hides_deeper_boundaries(tmp_path):
         _feed(kv, 4)
         assert store.put(MODEL, tokens[:boundary], [kv])
 
-    middle_key = store._chain_keys(MODEL, tuple(tokens))[1]
-    store._path(middle_key).unlink()
+    _snapshot_file(tmp_path, tokens[:8]).unlink()
 
     assert store.present_boundaries(MODEL, tokens) == (4,)
     assert store.load(MODEL, tokens, 12) is None
@@ -182,7 +188,7 @@ def test_a_full_state_file_restores_past_a_hole(tmp_path):
         assert store.put(MODEL, tokens[:boundary], [state])
 
     reopened = SSDPromptSnapshotStore(tmp_path, step=4, persistent=True)
-    reopened._path(reopened._chain_keys(MODEL, tuple(tokens))[1]).unlink()
+    _snapshot_file(tmp_path, tokens[:8]).unlink()
 
     assert reopened.present_boundaries(MODEL, tokens) == (12, 4)
     assert mx.array_equal(reopened.load(MODEL, tokens, 12)[0][0], state[0])
@@ -203,7 +209,7 @@ def test_an_older_full_state_entry_stands_alone_once_written_again(tmp_path):
 
     reopened = SSDPromptSnapshotStore(tmp_path, step=4, persistent=True)
     assert reopened.put(MODEL, tokens, [state])
-    reopened._path(reopened._chain_keys(MODEL, tuple(tokens))[0]).unlink()
+    _snapshot_file(tmp_path, tokens[:4]).unlink()
 
     assert reopened.present_boundaries(MODEL, tokens) == (8,)
 
@@ -228,6 +234,30 @@ def test_branching_prompts_share_their_common_chain(tmp_path):
     assert len(store) == 3
     assert store.present_boundaries(MODEL, trunk) == (8, 4)
     assert store.present_boundaries(MODEL, branch) == (8, 4)
+
+
+def test_signed_token_prefixes_keep_wire_names_and_restore_exact_kv(tmp_path):
+    store = SSDPromptSnapshotStore(tmp_path, step=4, persistent=True)
+    tokens = [0, 256, -(2**63), 2**63 - 1, 2**32, -3, 153, 2**16]
+    keys = mx.arange(8, dtype=mx.float32).reshape(1, 1, 8, 1)
+    values = keys + 8
+    kv = KVCache()
+    for start in (0, 4):
+        end = start + 4
+        kv.update_and_fetch(keys[:, :, start:end], values[:, :, start:end])
+        assert store.put(MODEL, tokens[:end], [kv])
+        assert _snapshot_file(tmp_path, tokens[:end]).is_file()
+
+    prompt = [*tokens, 56, 102]
+    branch = [*tokens[:7], 2**16 + 1, 56, 102]
+    for cache in (store, SSDPromptSnapshotStore(tmp_path, step=4, persistent=True)):
+        assert cache.present_boundaries(MODEL, prompt) == (8, 4)
+        assert cache.present_boundaries(MODEL, branch) == (4,)
+        assert cache.load(MODEL, branch, 8) is None
+        restored = cache.load(MODEL, prompt, 8)[0]
+        assert restored.offset == 8
+        assert mx.array_equal(restored.state[0], keys)
+        assert mx.array_equal(restored.state[1], values)
 
 
 def test_non_sliceable_members_ride_the_deepest_file(tmp_path):

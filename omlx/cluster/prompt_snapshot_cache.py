@@ -50,6 +50,7 @@ import threading
 from collections import OrderedDict
 from contextlib import suppress
 from dataclasses import dataclass
+from itertools import islice
 from pathlib import Path
 from typing import Any
 
@@ -401,9 +402,17 @@ def _wrap_for_save(
     return wrapped, not segmented
 
 
+def _pack_tokens(tokens: list[int], boundary: int) -> bytes:
+    return struct.pack(f"<{boundary}q", *map(int, islice(tokens, boundary)))
+
+
+def _snapshot_hasher(model: Any):
+    return hashlib.sha256(repr(model).encode("utf-8") + b"\x00")
+
+
 @dataclass
 class _Entry:
-    tokens: tuple[int, ...]
+    packed_tokens: bytes
     filename: str
     nbytes: int
     boundary: int
@@ -586,7 +595,7 @@ class SSDPromptSnapshotStore:
                 if not path.is_file() or path.stat().st_size != nbytes:
                     raise ValueError("snapshot manifest file is missing or changed")
                 self._index[key] = _Entry(
-                    (), filename, nbytes, boundary, row.get("standalone") is True
+                    b"", filename, nbytes, boundary, row.get("standalone") is True
                 )
                 self._nbytes += nbytes
                 indexed_files.add(filename)
@@ -634,16 +643,13 @@ class SSDPromptSnapshotStore:
                 os.unlink(temporary)
             logger.warning("could not persist prompt snapshot manifest: %s", error)
 
-    def _chain_keys(self, model: Any, tokens: tuple[int, ...]) -> list[str]:
-        """Digest per chain boundary, shortest first, sharing one hash walk."""
-
-        hasher = hashlib.sha256()
-        hasher.update(repr(model).encode("utf-8"))
-        hasher.update(b"\x00")
+    def _chain_keys(self, model: Any, packed_tokens: bytes) -> list[str]:
+        hasher = _snapshot_hasher(model)
+        stride = self.step * 8
+        view = memoryview(packed_tokens)
         keys = []
-        for start in range(0, len(tokens) - self.step + 1, self.step):
-            chunk = tokens[start : start + self.step]
-            hasher.update(struct.pack(f"<{len(chunk)}q", *chunk))
+        for start in range(0, len(view), stride):
+            hasher.update(view[start : start + stride])
             keys.append(hasher.copy().hexdigest())
         return keys
 
@@ -659,19 +665,22 @@ class SSDPromptSnapshotStore:
 
         if not self._serialisable:
             return False
-        token_tuple = tuple(int(t) for t in tokens)
-        boundary = len(token_tuple)
+        boundary = len(tokens)
         if boundary == 0 or boundary % self.step != 0:
             return False
-        key = self._chain_keys(model, token_tuple)[-1]
+        packed_tokens = _pack_tokens(tokens, boundary)
+        hasher = _snapshot_hasher(model)
+        hasher.update(packed_tokens)
+        key = hasher.hexdigest()
         wrapped, standalone = _wrap_for_save(
             cache, boundary=boundary, segment_start=boundary - self.step
         )
         with self._lock:
             entry = self._index.get(key)
-            if entry is not None and (
-                entry.tokens == token_tuple
-                or (not entry.tokens and entry.boundary == boundary)
+            if (
+                entry is not None
+                and entry.boundary == boundary
+                and packed_tokens.startswith(entry.packed_tokens)
             ):
                 entry.standalone = standalone
                 self._index.move_to_end(key)
@@ -713,7 +722,7 @@ class SSDPromptSnapshotStore:
             if previous is not None:
                 self._nbytes -= previous.nbytes
             self._index[key] = _Entry(
-                token_tuple, target.name, size, boundary, standalone
+                packed_tokens, target.name, size, boundary, standalone
             )
             self._nbytes += size
             self._index.move_to_end(key)
@@ -729,19 +738,17 @@ class SSDPromptSnapshotStore:
         rank's vote. A file without KV slabs restores its boundary alone.
         """
 
-        token_tuple = tuple(int(t) for t in tokens)
+        packed_tokens = _pack_tokens(tokens, len(tokens) // self.step * self.step)
         found: list[int] = []
         chained = True
         with self._lock:
-            for position, key in enumerate(self._chain_keys(model, token_tuple)):
+            for position, key in enumerate(self._chain_keys(model, packed_tokens)):
                 boundary = (position + 1) * self.step
                 entry = self._index.get(key)
                 if (
                     entry is None
-                    or (
-                        entry.tokens != token_tuple[:boundary]
-                        and not (not entry.tokens and entry.boundary == boundary)
-                    )
+                    or entry.boundary != boundary
+                    or not packed_tokens.startswith(entry.packed_tokens)
                     or not self._path(key).is_file()
                 ):
                     chained = False
@@ -753,21 +760,21 @@ class SSDPromptSnapshotStore:
     def load(self, model: Any, tokens: list[int], boundary: int) -> list[Any] | None:
         """Assemble the cache for ``tokens[:boundary]`` from its chain."""
 
-        token_tuple = tuple(int(t) for t in tokens)
-        if boundary <= 0 or boundary % self.step != 0 or boundary > len(token_tuple):
+        if boundary <= 0 or boundary % self.step != 0 or boundary > len(tokens):
             return None
-        chain = self._chain_keys(model, token_tuple[:boundary])
+        packed_tokens = _pack_tokens(tokens, boundary)
+        chain = self._chain_keys(model, packed_tokens)
         with self._lock:
             deepest = self._index.get(chain[-1])
             standalone = deepest is not None and deepest.standalone
             for position, key in enumerate(chain):
                 required = not standalone or position == len(chain) - 1
                 entry = self._index.get(key)
-                prefix = token_tuple[: (position + 1) * self.step]
                 expected_boundary = (position + 1) * self.step
-                if entry is None or (
-                    entry.tokens != prefix
-                    and not (not entry.tokens and entry.boundary == expected_boundary)
+                if (
+                    entry is None
+                    or entry.boundary != expected_boundary
+                    or not packed_tokens.startswith(entry.packed_tokens)
                 ):
                     if required:
                         return None
