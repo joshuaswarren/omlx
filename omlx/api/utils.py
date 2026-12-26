@@ -8,6 +8,7 @@ import contextlib
 import json
 import re
 import weakref
+from itertools import islice
 from typing import Any, List
 
 from .openai_models import Message
@@ -1067,34 +1068,52 @@ def _merge_consecutive_roles(messages: list[dict]) -> list[dict]:
         return messages
 
     merged: list[dict] = [messages[0].copy()]
+    text_parts: list[str] = []
+    owns_parts = False
 
-    for msg in messages[1:]:
+    for msg in islice(messages, 1, None):
         prev = merged[-1]
         if (
-            msg["role"] == prev["role"]
-            and msg["role"] in _MERGEABLE_ROLES
-            and not prev.get(_PRESERVE_BOUNDARY_KEY)
-            and not msg.get(_PRESERVE_BOUNDARY_KEY)
+            msg["role"] != prev["role"]
+            or msg["role"] not in _MERGEABLE_ROLES
+            or prev.get(_PRESERVE_BOUNDARY_KEY)
+            or msg.get(_PRESERVE_BOUNDARY_KEY)
         ):
-            prev_content = prev.get("content", "")
-            new_content = msg.get("content", "")
-            if prev_content and new_content:
-                prev_is_list = isinstance(prev_content, list)
-                new_is_list = isinstance(new_content, list)
-                if prev_is_list or new_is_list:
-                    # Convert both to list form for safe concatenation
-                    if not prev_is_list:
-                        prev_content = [{"type": "text", "text": prev_content}]
-                    if not new_is_list:
-                        new_content = [{"type": "text", "text": new_content}]
-                    prev["content"] = prev_content + new_content
-                else:
-                    prev["content"] = prev_content + "\n\n" + new_content
-            elif new_content:
-                prev["content"] = new_content
-        else:
+            if text_parts:
+                prev["content"] = "\n\n".join(text_parts)
+                text_parts.clear()
             merged.append(msg.copy())
+            owns_parts = False
+            continue
 
+        new_content = msg.get("content", "")
+        if not new_content:
+            continue
+        prev_content = prev.get("content", "")
+        if not prev_content:
+            prev["content"] = new_content
+        elif isinstance(prev_content, list):
+            if not owns_parts:
+                prev_content = prev_content.copy()
+                prev["content"] = prev_content
+                owns_parts = True
+            if isinstance(new_content, list):
+                prev_content.extend(new_content)
+            else:
+                prev_content.append({"type": "text", "text": new_content})
+        elif isinstance(new_content, list):
+            if text_parts:
+                prev_content = "\n\n".join(text_parts)
+                text_parts.clear()
+            prev["content"] = [{"type": "text", "text": prev_content}, *new_content]
+            owns_parts = True
+        else:
+            if not text_parts:
+                text_parts.append(prev_content)
+            text_parts.append(new_content)
+
+    if text_parts:
+        merged[-1]["content"] = "\n\n".join(text_parts)
     return merged
 
 

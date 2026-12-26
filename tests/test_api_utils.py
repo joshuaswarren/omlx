@@ -3413,8 +3413,34 @@ class TestMergeConsecutiveRoles:
         result = _merge_consecutive_roles(msgs)
         assert len(result) == 1
         content = result[0]["content"]
-        assert isinstance(content, list)
-        assert len(content) == 2
+        assert content == [msgs[0]["content"][0], msgs[1]["content"][0]]
+        assert len(msgs[0]["content"]) == 1
+
+    def test_merge_mixed_run_preserves_text_part_boundaries(self):
+        image = {"type": "image_url", "image_url": {"url": "https://example.com/a.png"}}
+        msgs = [
+            {"role": "user", "content": "First"},
+            {"role": "user", "content": ""},
+            {"role": "user", "content": "Second"},
+            {"role": "user", "content": [image]},
+            {"role": "user", "content": "Third"},
+            {"role": "user", "content": "Fourth"},
+            {"role": "assistant", "content": "Reply"},
+        ]
+
+        assert _merge_consecutive_roles(msgs) == [
+            {
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": "First\n\nSecond"},
+                    image,
+                    {"type": "text", "text": "Third"},
+                    {"type": "text", "text": "Fourth"},
+                ],
+            },
+            {"role": "assistant", "content": "Reply"},
+        ]
+        assert msgs[3]["content"] == [image]
 
     def test_merge_empty_string_with_list_content(self):
         """Empty string + list content should take the list content."""
