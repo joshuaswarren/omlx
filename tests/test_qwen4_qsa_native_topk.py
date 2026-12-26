@@ -130,6 +130,66 @@ def test_qwen4_qsa_topk_matches_causal_sentinel_rows(sentinel):
     not _native_available(),
     reason="native Qwen4 QSA top-k ABI is unavailable",
 )
+@pytest.mark.parametrize("blocks", [512, 513, 515, 1001, 2051])
+def test_fp32_topk_unaligned_row_widths_and_exact_k_match_reference(blocks):
+    """Multi-row odd widths cover all mod-4 row alignments and K == TOPK."""
+    rng = np.random.default_rng(700 + blocks)
+    scores = rng.standard_normal((1, 5, blocks), dtype=np.float32)
+
+    qsa_actual = fast.qsa_topk_indices(mx.array(scores))
+    qsa_expected = _sorted_sets(_reference_indices(mx.array(scores)))
+    mx.eval(qsa_actual, qsa_expected)
+    assert mx.array_equal(qsa_actual.astype(mx.int32), qsa_expected).item()
+
+    if fast.has_symbol("fp32_topk_indices"):
+        ds_actual = fast.fp32_topk_indices(mx.array(scores[0]), TOPK)
+        mx.eval(ds_actual)
+        assert mx.array_equal(ds_actual.astype(mx.int32), qsa_expected[0]).item()
+
+
+@pytest.mark.skipif(
+    not _native_available(),
+    reason="native Qwen4 QSA top-k ABI is unavailable",
+)
+def test_fp32_topk_resolves_22bit_collisions_and_cross_block_ties():
+    """Exercise Pass 3 (low-10-bit differences) and tie policies across 1024-wide blocks."""
+    blocks = 3075
+    rng = np.random.default_rng(911)
+    base_val = np.float32(1.5)
+    # Row 0: distinct values sharing the top 22 IEEE-754 bits (low-10-bit order).
+    # Row 1: exact ties spanning multiple 1024-element emit blocks.
+    scores = np.full((2, blocks), np.float32(-2.0), dtype=np.float32)
+    base_bits = np.uint32(base_val.view(np.uint32)) & np.uint32(0xFFFFFC00)
+    low_bits = rng.integers(0, 1024, size=blocks, dtype=np.uint32)
+    scores[0] = (base_bits | low_bits).view(np.float32)
+
+    strict_idx = np.array([3, 1023, 1024, 2047, 2048, 3074], dtype=np.int32)
+    tie_idx = np.setdiff1d(np.arange(100, 2900, 2, dtype=np.int32), strict_idx)
+    scores[1, tie_idx] = base_val
+    scores[1, strict_idx] = np.float32(2.0)
+
+    qsa_actual = fast.qsa_topk_indices(mx.array(scores[None]))
+    qsa_expected = _sorted_sets(_reference_indices(mx.array(scores[None])))
+    mx.eval(qsa_actual, qsa_expected)
+    assert mx.array_equal(qsa_actual.astype(mx.int32), qsa_expected).item()
+
+    if fast.has_symbol("fp32_topk_indices"):
+        ds_actual = fast.fp32_topk_indices(mx.array(scores), TOPK)
+        mx.eval(ds_actual)
+        ds_np = np.asarray(ds_actual, dtype=np.uint32)
+        tie_budget = TOPK - strict_idx.size
+        # Row 0: lowest-index ties when low_bits collide.
+        order0 = np.lexsort((np.arange(blocks), -scores[0].astype(np.float64)))
+        np.testing.assert_array_equal(ds_np[0], np.sort(order0[:TOPK]))
+        # Row 1: lowest-index tie members across block boundaries.
+        expected1 = np.sort(np.concatenate((strict_idx, tie_idx[:tie_budget])))
+        np.testing.assert_array_equal(ds_np[1], expected1)
+
+
+@pytest.mark.skipif(
+    not _native_available(),
+    reason="native Qwen4 QSA top-k ABI is unavailable",
+)
 @pytest.mark.parametrize(
     ("scores", "topk"),
     [

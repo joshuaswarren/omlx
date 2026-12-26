@@ -749,17 +749,62 @@ METAL_FUNC uint dsa_ordered_key_32(float x) {
   return (bits & 0x80000000u) ? ~bits : (bits | 0x80000000u);
 }
 
-// Exact FP32 selection for DSpark's decode-consistent index scores and Qwen4
-// QSA block scores. Four byte-wise radix passes identify the cutoff, then a
-// deterministic segmented scan writes the selected set without materializing
-// an O(K) index sheet. DSpark keeps the historical lowest-index-first cutoff
-// tie policy. Qwen4 uses HIGHEST_INDEX_TIES because
-//
-//   mx.argpartition(scores, kth=-TOPK)[..., -TOPK:]
-//
-// retains the highest-index members when an exact tie straddles the cutoff.
-// Reversing both segment ownership and each segment's scan makes that policy
-// deterministic without another row pass or a score perturbation.
+template <int THREADS>
+METAL_FUNC uint fp32_topk_block_scan(
+    uint val,
+    threadgroup atomic_uint* scratch,
+    thread uint& total_out,
+    uint simd,
+    uint lane) {
+  constexpr uint kSimdgroups = THREADS / 32;
+  const uint pre = metal::simd_prefix_exclusive_sum(val);
+  simdgroup_barrier(mem_flags::mem_threadgroup);
+  if (lane == 31u) {
+    atomic_store_explicit(&scratch[simd], pre + val, memory_order_relaxed);
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (simd == 0u) {
+    const uint wv = lane < kSimdgroups
+        ? atomic_load_explicit(&scratch[lane], memory_order_relaxed)
+        : 0u;
+    const uint wp = metal::simd_prefix_exclusive_sum(wv);
+    if (lane < kSimdgroups) {
+      atomic_store_explicit(&scratch[lane], wp, memory_order_relaxed);
+    }
+    if (lane == kSimdgroups - 1u) {
+      atomic_store_explicit(&scratch[kSimdgroups], wp + wv, memory_order_relaxed);
+    }
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  total_out = atomic_load_explicit(&scratch[kSimdgroups], memory_order_relaxed);
+  return atomic_load_explicit(&scratch[simd], memory_order_relaxed) + pre;
+}
+
+// Collapse matching active lanes into one threadgroup atomic per simdgroup.
+// Must be called uniformly across all lanes in the simdgroup.
+METAL_FUNC void fp32_topk_hist_add_simd(
+    threadgroup atomic_uint* simd_hist,
+    bool active,
+    uint bin,
+    uint weight,
+    uint lane) {
+  if (!metal::simd_any(active)) {
+    return;
+  }
+  const uint lead_lane = uint(metal::ctz(uint64_t(metal::simd_ballot(active))));
+  const uint lead = metal::simd_broadcast(bin, ushort(lead_lane));
+  const bool match = active && (bin == lead);
+  const uint sum = metal::simd_sum(match ? weight : 0u);
+  if (lane == 0u) {
+    atomic_fetch_add_explicit(&simd_hist[lead], sum, memory_order_relaxed);
+  }
+  if (active && !match) {
+    atomic_fetch_add_explicit(&simd_hist[bin], weight, memory_order_relaxed);
+  }
+}
+
+// Exact FP32 top-k selection for DSpark (lowest-index ties) and Qwen4 QSA
+// (highest-index ties, matching mx.argpartition), always emitted ascending.
 template <int TOPK, int THREADS, bool HIGHEST_INDEX_TIES>
 [[kernel, max_total_threads_per_threadgroup(THREADS)]] void
 dspark_fp32_topk_indices(
@@ -768,142 +813,253 @@ dspark_fp32_topk_indices(
     const constant DSATopKParams* params [[buffer(2)]],
     uint tid [[thread_position_in_threadgroup]],
     uint row [[threadgroup_position_in_grid]]) {
+  static_assert(THREADS == 256, "Expected THREADS=256.");
   if (row >= uint(params->rows)) {
     return;
   }
 
-  constexpr uint kSimdgroups = THREADS / 32;
-  threadgroup atomic_uint hist[256];
-  threadgroup uint state[2];
-  threadgroup uint partial_a[kSimdgroups];
-  threadgroup uint partial_b[kSimdgroups];
-
-  if (tid == 0) {
-    state[0] = 0;
-    state[1] = 0;
-  }
-  threadgroup_barrier(mem_flags::mem_threadgroup);
-
   const uint K = uint(params->K);
-  const uint segment = (K + THREADS - 1) / THREADS;
-  const uint logical_tid = HIGHEST_INDEX_TIES ? THREADS - 1 - tid : tid;
-  const uint start = logical_tid * segment;
-  const uint stop = metal::min(start + segment, K);
-  const uint count = start < K ? stop - start : 0u;
-  const device float* row_scores = scores + size_t(row) * K;
-
-  for (int shift = 24; shift >= 0; shift -= 8) {
-    if (tid < 256) {
-      atomic_store_explicit(&hist[tid], 0, memory_order_relaxed);
+  device uint* row_out = out + size_t(row) * TOPK;
+  if (K == uint(TOPK)) {
+    for (uint i = tid; i < uint(TOPK); i += uint(THREADS)) {
+      row_out[i] = i;
     }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-
-    const uint prefix = state[0];
-    for (uint step = 0; step < count; ++step) {
-      const uint index = HIGHEST_INDEX_TIES ? stop - 1 - step : start + step;
-      const uint key =
-          dsa_ordered_key_32<HIGHEST_INDEX_TIES>(row_scores[index]);
-      const bool prefix_match = shift == 24 ||
-          (key >> uint(shift + 8)) == (prefix >> uint(shift + 8));
-      if (prefix_match) {
-        atomic_fetch_add_explicit(
-            &hist[(key >> uint(shift)) & 255u], 1, memory_order_relaxed);
-      }
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-
-    if (tid == 0) {
-      uint greater = state[1];
-      uint selected_byte = 0;
-      for (int byte = 255; byte >= 0; --byte) {
-        const uint count =
-            atomic_load_explicit(&hist[byte], memory_order_relaxed);
-        if (greater + count >= uint(TOPK)) {
-          selected_byte = uint(byte);
-          break;
-        }
-        greater += count;
-      }
-      state[0] |= selected_byte << uint(shift);
-      state[1] = greater;
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
+    return;
   }
 
-  const uint threshold = state[0];
-  const uint greater_total = state[1];
-  uint local_greater = 0;
-  uint local_ties = 0;
-  for (uint step = 0; step < count; ++step) {
-    const uint index = HIGHEST_INDEX_TIES ? stop - 1 - step : start + step;
-    const uint key =
-        dsa_ordered_key_32<HIGHEST_INDEX_TIES>(row_scores[index]);
-    local_greater += key > threshold ? 1u : 0u;
-    local_ties += key == threshold ? 1u : 0u;
-  }
+  constexpr uint kSimdgroups = THREADS / 32;
+  threadgroup atomic_uint hist[2048];
+  threadgroup atomic_uint scratch[kSimdgroups + 1];
+  threadgroup atomic_uint state[3];
 
   const uint lane = tid & 31u;
   const uint simd = tid >> 5;
-  uint pre_greater = metal::simd_prefix_exclusive_sum(local_greater);
-  uint pre_ties = metal::simd_prefix_exclusive_sum(local_ties);
-  if (lane == 31) {
-    partial_a[simd] = pre_greater + local_greater;
-    partial_b[simd] = pre_ties + local_ties;
-  }
-  threadgroup_barrier(mem_flags::mem_threadgroup);
-  if (simd == 0) {
-    const uint group_greater = lane < kSimdgroups ? partial_a[lane] : 0u;
-    const uint group_ties = lane < kSimdgroups ? partial_b[lane] : 0u;
-    const uint group_pre_greater =
-        metal::simd_prefix_exclusive_sum(group_greater);
-    const uint group_pre_ties = metal::simd_prefix_exclusive_sum(group_ties);
-    if (lane < kSimdgroups) {
-      partial_a[lane] = group_pre_greater;
-      partial_b[lane] = group_pre_ties;
+  const device float* row_scores = scores + size_t(row) * K;
+  const uint align_off =
+      uint((reinterpret_cast<uintptr_t>(row_scores) >> 2) & 3u);
+  const uint head = (4u - align_off) & 3u;
+  const uint head_end = metal::min(head, K);
+  const uint vec_count = K > head_end ? ((K - head_end) >> 2) : 0u;
+  const uint tail_start = head_end + (vec_count << 2);
+  const device float4* row_vec4 =
+      reinterpret_cast<const device float4*>(row_scores + head_end);
+
+  uint prefix = 0u;
+  uint greater_total = 0u;
+  uint bucket_count = K;
+  int resolved_shift = 0;
+  bool exact_boundary = false;
+
+  for (int pass = 0; pass < 3; ++pass) {
+    const uint u_shift = pass == 0 ? 21u : (pass == 1 ? 10u : 0u);
+    const uint p_shift = pass == 1 ? 21u : 10u;
+    const uint nbins = pass == 2 ? 1024u : 2048u;
+    const uint mask = nbins - 1u;
+    const uint p_want = prefix >> p_shift;
+    const bool first_pass = pass == 0;
+
+    for (uint b = tid; b < nbins; b += uint(THREADS)) {
+      atomic_store_explicit(&hist[b], 0u, memory_order_relaxed);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (tid < head_end) {
+      const uint key = dsa_ordered_key_32<HIGHEST_INDEX_TIES>(row_scores[tid]);
+      if (first_pass || (key >> p_shift) == p_want) {
+        atomic_fetch_add_explicit(
+            &hist[(key >> u_shift) & mask], 1u, memory_order_relaxed);
+      }
+    }
+
+    for (uint base = 0u; base < vec_count; base += uint(THREADS)) {
+      const uint vi = base + tid;
+      const bool active = vi < vec_count;
+      uint b0 = 0u, b1 = 0u, b2 = 0u, b3 = 0u;
+      bool m0 = false, m1 = false, m2 = false, m3 = false;
+      if (active) {
+        const float4 v = row_vec4[vi];
+        const uint k0 = dsa_ordered_key_32<HIGHEST_INDEX_TIES>(v.x);
+        const uint k1 = dsa_ordered_key_32<HIGHEST_INDEX_TIES>(v.y);
+        const uint k2 = dsa_ordered_key_32<HIGHEST_INDEX_TIES>(v.z);
+        const uint k3 = dsa_ordered_key_32<HIGHEST_INDEX_TIES>(v.w);
+        m0 = first_pass || ((k0 >> p_shift) == p_want);
+        m1 = first_pass || ((k1 >> p_shift) == p_want);
+        m2 = first_pass || ((k2 >> p_shift) == p_want);
+        m3 = first_pass || ((k3 >> p_shift) == p_want);
+        b0 = (k0 >> u_shift) & mask;
+        b1 = (k1 >> u_shift) & mask;
+        b2 = (k2 >> u_shift) & mask;
+        b3 = (k3 >> u_shift) & mask;
+      }
+      if (!first_pass && !metal::simd_any(m0 || m1 || m2 || m3)) {
+        continue;
+      }
+      const bool same4 =
+          m0 && m1 && m2 && m3 && (b0 == b1) && (b0 == b2) && (b0 == b3);
+      if (metal::simd_all(same4 && b0 == metal::simd_broadcast_first(b0))) {
+        if (lane == 0u) {
+          atomic_fetch_add_explicit(&hist[b0], 128u, memory_order_relaxed);
+        }
+      } else {
+        fp32_topk_hist_add_simd(&hist[0], m0, b0, 1u, lane);
+        fp32_topk_hist_add_simd(&hist[0], m1, b1, 1u, lane);
+        fp32_topk_hist_add_simd(&hist[0], m2, b2, 1u, lane);
+        fp32_topk_hist_add_simd(&hist[0], m3, b3, 1u, lane);
+      }
+    }
+
+    const uint tail_i = tail_start + tid;
+    if (tail_i < K) {
+      const uint key =
+          dsa_ordered_key_32<HIGHEST_INDEX_TIES>(row_scores[tail_i]);
+      if (first_pass || (key >> p_shift) == p_want) {
+        atomic_fetch_add_explicit(
+            &hist[(key >> u_shift) & mask], 1u, memory_order_relaxed);
+      }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    // Parallel descending scan over nbins (8 bins/thread for 2048, 4 for 1024).
+    const uint bins_per_t = nbins >> 8;
+    const uint base_bin = nbins - 1u - tid * bins_per_t;
+    uint t_sum = 0u;
+    for (uint s = 0u; s < bins_per_t; ++s) {
+      t_sum += atomic_load_explicit(&hist[base_bin - s], memory_order_relaxed);
+    }
+    uint unused_total = 0u;
+    const uint pre = fp32_topk_block_scan<THREADS>(
+        t_sum, scratch, unused_total, simd, lane);
+    const uint base_greater = greater_total + pre;
+    if (base_greater < uint(TOPK) && base_greater + t_sum >= uint(TOPK)) {
+      uint run = base_greater;
+      for (uint s = 0u; s < bins_per_t; ++s) {
+        const uint b = base_bin - s;
+        const uint c = atomic_load_explicit(&hist[b], memory_order_relaxed);
+        if (run + c >= uint(TOPK)) {
+          atomic_store_explicit(&state[0], b, memory_order_relaxed);
+          atomic_store_explicit(&state[1], run, memory_order_relaxed);
+          atomic_store_explicit(&state[2], c, memory_order_relaxed);
+          break;
+        }
+        run += c;
+      }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const uint sel_bin = atomic_load_explicit(&state[0], memory_order_relaxed);
+    greater_total = atomic_load_explicit(&state[1], memory_order_relaxed);
+    bucket_count = atomic_load_explicit(&state[2], memory_order_relaxed);
+    prefix |= sel_bin << u_shift;
+
+    if (greater_total + bucket_count == uint(TOPK)) {
+      resolved_shift = int(u_shift);
+      exact_boundary = true;
+      break;
     }
   }
-  threadgroup_barrier(mem_flags::mem_threadgroup);
-  pre_greater += partial_a[simd];
-  pre_ties += partial_b[simd];
 
+  // Single coalesced float4 block-ordered emit pass (1024 elements per block).
+  const uint u_res_shift = uint(resolved_shift);
+  const uint min_prefix = prefix >> u_res_shift;
   const uint tie_budget = uint(TOPK) - greater_total;
-  const uint selected_ties = pre_ties >= tie_budget
-      ? 0u
-      : metal::min(local_ties, tie_budget - pre_ties);
-  const uint local_selected = local_greater + selected_ties;
+  const bool row_aligned = align_off == 0u;
+  const uint num_blocks = (K + 1023u) >> 10;
+  const bool walk_desc = !exact_boundary && HIGHEST_INDEX_TIES;
 
-  uint pre_selected = metal::simd_prefix_exclusive_sum(local_selected);
-  if (lane == 31) {
-    partial_a[simd] = pre_selected + local_selected;
-  }
-  threadgroup_barrier(mem_flags::mem_threadgroup);
-  if (simd == 0) {
-    const uint group_selected = lane < kSimdgroups ? partial_a[lane] : 0u;
-    const uint group_pre_selected =
-        metal::simd_prefix_exclusive_sum(group_selected);
-    if (lane < kSimdgroups) {
-      partial_a[lane] = group_pre_selected;
-    }
-  }
-  threadgroup_barrier(mem_flags::mem_threadgroup);
+  uint out_emitted = 0u;
+  uint ties_emitted = 0u;
 
-  uint output_pos = partial_a[simd] + pre_selected;
-  uint ties_seen = pre_ties;
-  device uint* row_out = out + size_t(row) * TOPK;
-  for (uint step = 0; step < count; ++step) {
-    const uint index = HIGHEST_INDEX_TIES ? stop - 1 - step : start + step;
-    const uint key =
-        dsa_ordered_key_32<HIGHEST_INDEX_TIES>(row_scores[index]);
-    bool selected = key > threshold;
-    if (key == threshold) {
-      selected = ties_seen < tie_budget;
-      ties_seen++;
+  for (uint bi = 0u; bi < num_blocks; ++bi) {
+    const uint block_id = walk_desc ? (num_blocks - 1u - bi) : bi;
+    const uint idx0 = (block_id << 10) + (tid << 2);
+
+    uint k0 = 0u, k1 = 0u, k2 = 0u, k3 = 0u;
+    bool v0 = false, v1 = false, v2 = false, v3 = false;
+    if (row_aligned && idx0 + 4u <= K) {
+      const float4 v =
+          reinterpret_cast<const device float4*>(row_scores)[idx0 >> 2];
+      k0 = dsa_ordered_key_32<HIGHEST_INDEX_TIES>(v.x);
+      k1 = dsa_ordered_key_32<HIGHEST_INDEX_TIES>(v.y);
+      k2 = dsa_ordered_key_32<HIGHEST_INDEX_TIES>(v.z);
+      k3 = dsa_ordered_key_32<HIGHEST_INDEX_TIES>(v.w);
+      v0 = v1 = v2 = v3 = true;
+    } else {
+      if (idx0 < K) {
+        k0 = dsa_ordered_key_32<HIGHEST_INDEX_TIES>(row_scores[idx0]);
+        v0 = true;
+      }
+      if (idx0 + 1u < K) {
+        k1 = dsa_ordered_key_32<HIGHEST_INDEX_TIES>(row_scores[idx0 + 1u]);
+        v1 = true;
+      }
+      if (idx0 + 2u < K) {
+        k2 = dsa_ordered_key_32<HIGHEST_INDEX_TIES>(row_scores[idx0 + 2u]);
+        v2 = true;
+      }
+      if (idx0 + 3u < K) {
+        k3 = dsa_ordered_key_32<HIGHEST_INDEX_TIES>(row_scores[idx0 + 3u]);
+        v3 = true;
+      }
     }
-    if (selected) {
-      // The reversed traversal emits descending indices; mirror them so the
-      // Qwen4 caller receives the chronological order without a sort.
-      row_out[HIGHEST_INDEX_TIES ? uint(TOPK) - 1u - output_pos : output_pos] = index;
-      output_pos++;
+
+    uint sel_mask = 0u;
+    if (exact_boundary) {
+      if (v0 && (k0 >> u_res_shift) >= min_prefix) sel_mask |= 1u;
+      if (v1 && (k1 >> u_res_shift) >= min_prefix) sel_mask |= 2u;
+      if (v2 && (k2 >> u_res_shift) >= min_prefix) sel_mask |= 4u;
+      if (v3 && (k3 >> u_res_shift) >= min_prefix) sel_mask |= 8u;
+    } else {
+      if (v0 && k0 > prefix) sel_mask |= 1u;
+      if (v1 && k1 > prefix) sel_mask |= 2u;
+      if (v2 && k2 > prefix) sel_mask |= 4u;
+      if (v3 && k3 > prefix) sel_mask |= 8u;
+
+      if (ties_emitted < tie_budget) {
+        uint eq_mask = 0u;
+        if (v0 && k0 == prefix) eq_mask |= 1u;
+        if (v1 && k1 == prefix) eq_mask |= 2u;
+        if (v2 && k2 == prefix) eq_mask |= 4u;
+        if (v3 && k3 == prefix) eq_mask |= 8u;
+
+        const uint eq_cnt = uint(metal::popcount(eq_mask));
+        uint block_ties = 0u;
+        const uint asc_eq_pre = fp32_topk_block_scan<THREADS>(
+            eq_cnt, scratch, block_ties, simd, lane);
+        if (eq_mask != 0u) {
+          if (HIGHEST_INDEX_TIES) {
+            uint r = ties_emitted + (block_ties - asc_eq_pre - eq_cnt);
+            if (eq_mask & 8u) { if (r < tie_budget) sel_mask |= 8u; r++; }
+            if (eq_mask & 4u) { if (r < tie_budget) sel_mask |= 4u; r++; }
+            if (eq_mask & 2u) { if (r < tie_budget) sel_mask |= 2u; r++; }
+            if (eq_mask & 1u) { if (r < tie_budget) sel_mask |= 1u; r++; }
+          } else {
+            uint r = ties_emitted + asc_eq_pre;
+            if (eq_mask & 1u) { if (r < tie_budget) sel_mask |= 1u; r++; }
+            if (eq_mask & 2u) { if (r < tie_budget) sel_mask |= 2u; r++; }
+            if (eq_mask & 4u) { if (r < tie_budget) sel_mask |= 4u; r++; }
+            if (eq_mask & 8u) { if (r < tie_budget) sel_mask |= 8u; r++; }
+          }
+        }
+        ties_emitted += block_ties;
+      }
+    }
+
+    const uint sel_cnt = uint(metal::popcount(sel_mask));
+    uint block_sel = 0u;
+    const uint asc_sel_pre = fp32_topk_block_scan<THREADS>(
+        sel_cnt, scratch, block_sel, simd, lane);
+    if (sel_mask != 0u) {
+      uint pos = walk_desc
+          ? (uint(TOPK) - out_emitted - block_sel + asc_sel_pre)
+          : (out_emitted + asc_sel_pre);
+      if (sel_mask & 1u) row_out[pos++] = idx0;
+      if (sel_mask & 2u) row_out[pos++] = idx0 + 1u;
+      if (sel_mask & 4u) row_out[pos++] = idx0 + 2u;
+      if (sel_mask & 8u) row_out[pos++] = idx0 + 3u;
+    }
+    out_emitted += block_sel;
+    if (out_emitted == uint(TOPK)) {
+      break;
     }
   }
 }
