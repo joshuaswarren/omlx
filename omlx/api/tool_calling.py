@@ -3744,10 +3744,13 @@ class ToolCallStreamFilter:
     @staticmethod
     def _partial_prefix_len(text: str, marker: str) -> int:
         """Longest suffix of text that is a proper prefix of marker."""
-        max_len = min(len(text), len(marker) - 1)
-        for n in range(max_len, 0, -1):
-            if text.endswith(marker[:n]):
-                return n
+        end = len(text)
+        start = max(0, end - len(marker) + 1)
+        first = marker[:1]
+        while (start := text.find(first, start)) != -1:
+            if marker.startswith(text[start:]):
+                return end - start
+            start += 1
         return 0
 
     @staticmethod

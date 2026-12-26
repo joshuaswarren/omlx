@@ -1584,6 +1584,19 @@ def test_malformed_payload_keeps_prose_after_a_real_close_marker(
     assert f.take_recovery_candidate() == ""
 
 
+def test_custom_markers_with_repeated_starts_survive_chunk_boundaries():
+    tokenizer = _make_tokenizer_with_end("§§call>", "§§end>")
+    f = ToolCallStreamFilter(tokenizer, capture_ordered_segments=True)
+    payload = '{"name":"write","arguments":{"content":"§x§"}}'
+
+    assert f.feed("Before §x§") == "Before §x"
+    assert f.feed("§call>" + payload + "§") == ""
+    assert f.feed("§end> After") == " After"
+    assert f.finish() == ""
+    assert f.take_completed_envelopes() == ["§§call>" + payload + "§§end>"]
+    assert f.take_recovery_candidate() == ""
+
+
 def test_embedded_close_marker_still_bounds_the_envelope():
     """The #2507 case must not regress: a marker inside JSON is not the close."""
     f = ToolCallStreamFilter(_make_tokenizer())
