@@ -2,8 +2,10 @@
 """Tests for the in-memory hot cache tier in PagedSSDCacheManager."""
 
 import queue
+import random
 import threading
 import time
+from collections import Counter, OrderedDict
 from pathlib import Path
 from typing import List
 from unittest.mock import patch
@@ -760,6 +762,159 @@ class TestHotCacheByteAccounting:
         assert budget.put(owner, b"d", 1, b"c") == [(owner, b"d")]
         assert budget.put(owner, b"e", 1, b"d") == [(owner, b"e")]
         assert budget.put(owner, b"x", 1) == [(owner, b"c")]
+
+    def test_shared_budget_eviction_matches_linear_lru_under_mixed_mutations(self):
+        """Indexed leaf eviction in SharedHotCacheBudget must match linear LRU."""
+        class _FakeOwner:
+            def __init__(self, name: str):
+                self.name = name
+                self.evicted: list[bytes] = []
+
+            def _hot_cache_remove(self, block_hash: bytes, *, update_budget: bool):
+                assert update_budget is False
+                return {"hash": block_hash}
+
+            def _handle_hot_cache_eviction(self, block_hash: bytes, entry: dict):
+                self.evicted.append(block_hash)
+
+        class _ReferenceBudget:
+            def __init__(self, max_bytes: int):
+                self.max_bytes = max_bytes
+                self.entries: OrderedDict[tuple[int, bytes], list] = OrderedDict()
+                self.children: Counter[tuple[int, bytes | None]] = Counter()
+                self.total_bytes = 0
+
+            def _pop(self, key: tuple[int, bytes]):
+                entry = self.entries.pop(key, None)
+                if entry is not None:
+                    self.total_bytes = max(0, self.total_bytes - entry[2])
+                    parent = (key[0], entry[3])
+                    self.children[parent] -= 1
+                    if not self.children[parent]:
+                        del self.children[parent]
+                return entry
+
+            def _touch(self, key: tuple[int, bytes]):
+                entry = self.entries.get(key)
+                if entry is not None:
+                    parent = self.entries.get((key[0], entry[3]))
+                    entry[4] = entry[3] is None or (parent is not None and parent[4])
+                    self.entries.move_to_end(key, last=entry[4])
+
+            def _oldest(self, protected: set[bytes]) -> tuple[int, bytes] | None:
+                fallback = None
+                for key in self.entries:
+                    if key[1] in protected:
+                        continue
+                    if key not in self.children:
+                        return key
+                    fallback = fallback or key
+                return fallback
+
+            def put(self, owner, block_hash: bytes, size: int, parent: bytes | None):
+                key = (id(owner), block_hash)
+                self._pop(key)
+                self.entries[key] = [owner, block_hash, size, parent, True]
+                self.children[(key[0], parent)] += 1
+                self.total_bytes += size
+                self._touch(key)
+                victims = []
+                while self.total_bytes > self.max_bytes:
+                    vk = self._oldest(set())
+                    if vk == key and len(self.entries) == 1:
+                        break
+                    v = self._pop(vk)
+                    victims.append((v[0], v[1]))
+                return victims
+
+            def touch(self, owner, block_hash: bytes):
+                self._touch((id(owner), block_hash))
+
+            def forget(self, owner, block_hash: bytes):
+                self._pop((id(owner), block_hash))
+
+            def forget_owner(self, owner):
+                oid = id(owner)
+                for key in [k for k in self.entries if k[0] == oid]:
+                    self._pop(key)
+
+            def shrink_to(self, target_bytes: int, protected: set[bytes]):
+                victims = []
+                while self.total_bytes > target_bytes and self.entries:
+                    vk = self._oldest(protected)
+                    if vk is None:
+                        break
+                    v = self._pop(vk)
+                    victims.append((v[0], v[1], v[2]))
+                return sum(v[2] for v in victims), [(v[0], v[1]) for v in victims]
+
+        owner_a = _FakeOwner("a")
+        owner_b = _FakeOwner("b")
+        owners = (owner_a, owner_b)
+        budget = SharedHotCacheBudget(12)
+        ref = _ReferenceBudget(12)
+
+        # Explicit fallback case: all leaves protected forces ancestor eviction,
+        # and protected leaves must remain evictable once unprotected.
+        for block, parent in ((b"p0", None), (b"p1", b"p0"), (b"p2", b"p1")):
+            assert budget.put(owner_a, block, 2, parent) == ref.put(
+                owner_a, block, 2, parent
+            )
+        owner_a.evicted.clear()
+        freed = budget.shrink_to(2, protected_hashes={b"p2"})
+        ref_freed, ref_victims = ref.shrink_to(2, {b"p2"})
+        assert freed == ref_freed == 4
+        assert owner_a.evicted == [h for _, h in ref_victims] == [b"p0", b"p1"]
+        owner_a.evicted.clear()
+        assert budget.shrink_to(0, protected_hashes=set()) == ref.shrink_to(0, set())[0]
+        assert owner_a.evicted == [b"p2"]
+        assert budget.total_bytes == 0
+
+        rng = random.Random(18128)
+        pool = [f"h_{i:02d}".encode() for i in range(18)]
+
+        for _ in range(500):
+            op = rng.random()
+            live = list(ref.entries.keys())
+            if op < 0.50 or not live:
+                owner = rng.choice(owners)
+                block = rng.choice(pool)
+                owner_live = [k[1] for k in live if k[0] == id(owner)]
+                parent_choices: list[bytes | None] = [None, block, b"missing_parent"]
+                if owner_live:
+                    parent_choices.extend(rng.sample(owner_live, min(3, len(owner_live))))
+                parent = rng.choice(parent_choices)
+                size = rng.randint(1, 3)
+                assert budget.put(owner, block, size, parent) == ref.put(
+                    owner, block, size, parent
+                )
+            elif op < 0.72:
+                oid, block = rng.choice(live)
+                owner = owner_a if oid == id(owner_a) else owner_b
+                budget.touch(owner, block)
+                ref.touch(owner, block)
+            elif op < 0.84:
+                oid, block = rng.choice(live)
+                owner = owner_a if oid == id(owner_a) else owner_b
+                budget.forget(owner, block)
+                ref.forget(owner, block)
+            elif op < 0.96:
+                owner_a.evicted.clear()
+                owner_b.evicted.clear()
+                protected = set(rng.sample(pool, rng.randint(0, 6)))
+                target = rng.randint(0, max(0, ref.total_bytes))
+                freed = budget.shrink_to(target, protected_hashes=protected)
+                ref_freed, ref_victims = ref.shrink_to(target, protected)
+                assert freed == ref_freed
+                assert owner_a.evicted == [h for o, h in ref_victims if o is owner_a]
+                assert owner_b.evicted == [h for o, h in ref_victims if o is owner_b]
+            else:
+                owner = rng.choice(owners)
+                budget.forget_owner(owner)
+                ref.forget_owner(owner)
+
+            assert budget.total_bytes == ref.total_bytes
+            assert list(budget._entries.keys()) == list(ref.entries.keys())
 
     def test_shared_budget_shrink_respects_lru_and_protected_hashes(self, tmp_path):
         """Pressure shrink should skip protected active-request chains."""

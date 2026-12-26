@@ -12,6 +12,7 @@ import json
 import logging
 import os
 import queue
+import random
 import shutil
 import threading
 import time
@@ -538,6 +539,130 @@ class TestPagedSSDCacheIndex:
         assert len(all_hashes) == 3
         for h in hashes:
             assert h in all_hashes
+
+    def test_lru_leaf_matches_linear_scan_under_mixed_mutations(self):
+        """Indexed leaf selection must match linear _lru scan across all mutations."""
+        def reference_lru_leaf(
+            idx: PagedSSDCacheIndex, keep: tuple[bytes, ...] = ()
+        ) -> bytes | None:
+            for block_hash in idx._lru:
+                if block_hash not in keep and block_hash not in idx._children:
+                    return block_hash
+            return None
+
+        def assert_parity(
+            idx: PagedSSDCacheIndex, keep_cases: list[tuple[bytes, ...]]
+        ) -> None:
+            for keep in keep_cases:
+                got = idx.lru_leaf(keep)
+                got_hash = got.block_hash if got is not None else None
+                assert got_hash == reference_lru_leaf(idx, keep)
+
+        directory = PagedSSDCacheIndex(max_size_bytes=1024**3)
+        view_a = PagedSSDCacheIndex(max_size_bytes=1024**3, directory=directory)
+        view_b = PagedSSDCacheIndex(max_size_bytes=1024**3, directory=directory)
+        views = (view_a, view_b)
+
+        rng = random.Random(18128)
+        pool = [f"blk_{i:03d}".encode() for i in range(40)]
+        ts = 100.0
+
+        def make_meta(
+            block_hash: bytes,
+            parent_hash: bytes | None,
+            access_ts: float,
+            size: int = 1024,
+        ) -> PagedSSDBlockMetadata:
+            return PagedSSDBlockMetadata(
+                block_hash=block_hash,
+                file_path=Path(f"/tmp/{block_hash.decode()}.safetensors"),
+                file_size=size,
+                token_count=64,
+                created_at=access_ts,
+                last_access=access_ts,
+                num_layers=32,
+                parent_hash=parent_hash,
+            )
+
+        # Cover out-of-order child-before-parent, overwrite keeping parent,
+        # overwrite changing parent, self-parent, and touching internal nodes.
+        view_a.add(make_meta(b"out_child", b"out_parent", 1.0))
+        view_a.add(make_meta(b"out_parent", None, 2.0))
+        view_a.add(make_meta(b"self_loop", b"self_loop", 3.0))
+        assert_parity(directory, [(), (b"out_child",), (b"out_child", b"out_parent")])
+        assert_parity(view_a, [(), (b"out_child",)])
+
+        # Overwrite self_loop to a real parent, then overwrite with same parent.
+        view_a.add(make_meta(b"self_loop", b"out_child", 4.0, size=2048))
+        view_a.add(make_meta(b"self_loop", b"out_child", 5.0, size=512))
+        assert_parity(directory, [(), (b"self_loop",)])
+        view_a.remove(b"self_loop")
+        view_a.remove(b"out_child")
+        view_a.remove(b"out_parent")
+        assert directory.count == 0
+        assert directory.lru_leaf() is None
+
+        for step in range(400):
+            ts += 1.0
+            op = rng.random()
+            live = list(directory._lru)
+            if op < 0.45 or not live:
+                block_hash = rng.choice(pool)
+                view = rng.choice(views)
+                parent_choices: list[bytes | None] = [None, block_hash]
+                if live:
+                    parent_choices.extend(rng.sample(live, min(4, len(live))))
+                parent_hash = rng.choice(parent_choices)
+                # Ensure parent is acyclic except occasional explicit self-parent.
+                if parent_hash is not None and parent_hash != block_hash:
+                    cur = parent_hash
+                    seen = {block_hash}
+                    while cur is not None:
+                        if cur in seen:
+                            parent_hash = None
+                            break
+                        seen.add(cur)
+                        meta = directory.get(cur)
+                        cur = meta.parent_hash if meta is not None else None
+                view.add(
+                    make_meta(
+                        block_hash,
+                        parent_hash,
+                        rng.uniform(1.0, 500.0) if step % 17 == 0 else ts,
+                    )
+                )
+            elif op < 0.72:
+                target = rng.choice(live)
+                view = directory.view_of(target)
+                view.touch(target)
+            elif op < 0.92:
+                keep = (rng.choice(live),) if rng.random() < 0.35 else ()
+                leaf = directory.lru_leaf(keep)
+                target = leaf.block_hash if leaf is not None else rng.choice(live)
+                directory.view_of(target).remove(target)
+            else:
+                directory.sort_lru_by_last_access()
+                view_a.sort_lru_by_last_access()
+                view_b.sort_lru_by_last_access()
+
+            leaves = [h for h in directory._lru if h not in directory._children]
+            keep_cases: list[tuple[bytes, ...]] = [()]
+            if leaves:
+                keep_cases.append((leaves[0],))
+                keep_cases.append(tuple(leaves[: min(5, len(leaves))]))
+                keep_cases.append(tuple(leaves))
+            assert_parity(directory, keep_cases)
+            assert_parity(view_a, [(), tuple(leaves[:2])])
+            assert_parity(view_b, [(), tuple(leaves[:2])])
+
+        # Drain every remaining leaf in strict parity order.
+        while True:
+            expected = reference_lru_leaf(directory)
+            got = directory.lru_leaf()
+            assert (got.block_hash if got is not None else None) == expected
+            if expected is None:
+                break
+            directory.view_of(expected).remove(expected)
 
 
 class TestPagedSSDCacheManager:

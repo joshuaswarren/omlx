@@ -31,9 +31,10 @@ import time
 import uuid
 import weakref
 from collections import Counter, OrderedDict
+from collections.abc import Collection
 from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import Any
+from typing import Any, Generic, TypeVar
 
 import numpy as np
 
@@ -1270,6 +1271,131 @@ class PagedSSDBlockMetadata:
         )
 
 
+_HeapKey = TypeVar("_HeapKey")
+
+
+class _IndexedMinHeap(Generic[_HeapKey]):
+    __slots__ = ("_heap", "_pos")
+
+    def __init__(self) -> None:
+        self._heap: list[tuple[int, _HeapKey]] = []
+        self._pos: dict[_HeapKey, int] = {}
+
+    def __bool__(self) -> bool:
+        return bool(self._heap)
+
+    def __contains__(self, key: _HeapKey) -> bool:
+        return key in self._pos
+
+    def peek_key(self) -> _HeapKey:
+        return self._heap[0][1]
+
+    def push_or_update(self, key: _HeapKey, priority: int) -> None:
+        heap = self._heap
+        pos = self._pos
+        idx = pos.get(key)
+        if idx is None:
+            idx = len(heap)
+            heap.append((priority, key))
+            pos[key] = idx
+            self._sift_up(idx)
+            return
+        old_priority = heap[idx][0]
+        if priority == old_priority:
+            return
+        heap[idx] = (priority, key)
+        if priority < old_priority:
+            self._sift_up(idx)
+        else:
+            self._sift_down(idx)
+
+    def replace_key(
+        self, old_key: _HeapKey, new_key: _HeapKey, priority: int
+    ) -> bool:
+        pos = self._pos
+        idx = pos.pop(old_key, None)
+        if idx is None:
+            return False
+        heap = self._heap
+        old_priority = heap[idx][0]
+        heap[idx] = (priority, new_key)
+        pos[new_key] = idx
+        if priority < old_priority:
+            self._sift_up(idx)
+        elif priority > old_priority:
+            self._sift_down(idx)
+        return True
+
+    def discard(self, key: _HeapKey) -> None:
+        pos = self._pos
+        idx = pos.pop(key, None)
+        if idx is None:
+            return
+        heap = self._heap
+        last = heap.pop()
+        if idx < len(heap):
+            heap[idx] = last
+            pos[last[1]] = idx
+            if idx > 0 and last[0] < heap[(idx - 1) >> 1][0]:
+                self._sift_up(idx)
+            else:
+                self._sift_down(idx)
+
+    def pop_min(self) -> tuple[int, _HeapKey]:
+        heap = self._heap
+        pos = self._pos
+        item = heap[0]
+        del pos[item[1]]
+        last = heap.pop()
+        if heap:
+            heap[0] = last
+            pos[last[1]] = 0
+            self._sift_down(0)
+        return item
+
+    def reset_sorted(self, items: list[tuple[int, _HeapKey]]) -> None:
+        self._heap = items
+        self._pos = {key: idx for idx, (_, key) in enumerate(items)}
+
+    def _sift_up(self, idx: int) -> None:
+        heap = self._heap
+        pos = self._pos
+        item = heap[idx]
+        priority = item[0]
+        while idx > 0:
+            parent_idx = (idx - 1) >> 1
+            parent = heap[parent_idx]
+            if priority >= parent[0]:
+                break
+            heap[idx] = parent
+            pos[parent[1]] = idx
+            idx = parent_idx
+        heap[idx] = item
+        pos[item[1]] = idx
+
+    def _sift_down(self, idx: int) -> None:
+        heap = self._heap
+        pos = self._pos
+        n = len(heap)
+        item = heap[idx]
+        priority = item[0]
+        while True:
+            child_idx = (idx << 1) + 1
+            if child_idx >= n:
+                break
+            right_idx = child_idx + 1
+            if right_idx < n and heap[right_idx][0] < heap[child_idx][0]:
+                child_idx = right_idx
+            child = heap[child_idx]
+            if priority <= child[0]:
+                break
+            heap[idx] = child
+            pos[child[1]] = idx
+            idx = child_idx
+        heap[idx] = item
+        pos[item[1]] = idx
+
+
 class PagedSSDCacheIndex:
     """
     In-memory index of SSD cache files.
@@ -1292,6 +1418,11 @@ class PagedSSDCacheIndex:
         self._index: dict[bytes, PagedSSDBlockMetadata] = {}
         self._lru: OrderedDict[bytes, float] = OrderedDict()
         self._children: Counter[bytes | None] = Counter()
+        # Lazily built on first lru_leaf() call so non-evicting views pay zero
+        # heap maintenance cost; _lru_seq holds monotonic _lru order ranks.
+        self._lru_seq: dict[bytes, int] = {}
+        self._leaf_heap: _IndexedMinHeap[bytes] | None = None
+        self._next_seq: int = 0
         self._total_size: int = 0
         self._max_size: int = max_size_bytes
         self._directory = directory
@@ -1301,6 +1432,23 @@ class PagedSSDCacheIndex:
             with self._lock:
                 directory._views.add(self)
 
+    def _ensure_leaf_heap(self) -> _IndexedMinHeap[bytes]:
+        heap = self._leaf_heap
+        if heap is None:
+            heap = _IndexedMinHeap()
+            lru_seq: dict[bytes, int] = {}
+            leaves: list[tuple[int, bytes]] = []
+            children = self._children
+            for seq, block_hash in enumerate(self._lru, start=1):
+                lru_seq[block_hash] = seq
+                if block_hash not in children:
+                    leaves.append((seq, block_hash))
+            self._lru_seq = lru_seq
+            self._next_seq = len(self._lru)
+            heap.reset_sorted(leaves)
+            self._leaf_heap = heap
+        return heap
+
     def add(self, metadata: PagedSSDBlockMetadata) -> None:
         """
         Add a block to the index.
@@ -1309,16 +1457,43 @@ class PagedSSDCacheIndex:
             metadata: Block metadata to add.
         """
         with self._lock:
-            # Remove existing entry if present
-            if metadata.block_hash in self._index:
-                old_meta = self._index[metadata.block_hash]
+            block_hash = metadata.block_hash
+            parent_hash = metadata.parent_hash
+            heap = self._leaf_heap
+            parent_became_nonleaf = False
+            old_meta = self._index.get(block_hash)
+            if old_meta is not None:
                 self._total_size -= old_meta.file_size
-                del self._lru[metadata.block_hash]
-                self._drop_child(old_meta.parent_hash)
+                del self._lru[block_hash]
+                if heap is not None:
+                    self._lru_seq.pop(block_hash, None)
+                    heap.discard(block_hash)
+                if old_meta.parent_hash != parent_hash:
+                    self._drop_child(old_meta.parent_hash)
+                    parent_became_nonleaf = (
+                        parent_hash is not None and parent_hash not in self._children
+                    )
+                    self._children[parent_hash] += 1
+            else:
+                parent_became_nonleaf = (
+                    parent_hash is not None and parent_hash not in self._children
+                )
+                self._children[parent_hash] += 1
 
-            self._index[metadata.block_hash] = metadata
-            self._lru[metadata.block_hash] = metadata.last_access
-            self._children[metadata.parent_hash] += 1
+            self._index[block_hash] = metadata
+            self._lru[block_hash] = metadata.last_access
+            if heap is not None:
+                self._next_seq += 1
+                seq = self._next_seq
+                self._lru_seq[block_hash] = seq
+                if parent_became_nonleaf and parent_hash is not None:
+                    if block_hash not in self._children:
+                        if not heap.replace_key(parent_hash, block_hash, seq):
+                            heap.push_or_update(block_hash, seq)
+                    else:
+                        heap.discard(parent_hash)
+                elif block_hash not in self._children:
+                    heap.push_or_update(block_hash, seq)
             self._total_size += metadata.file_size
             if self._directory is not None:
                 # Each index adjusts its own total from its own entry's size.
@@ -1328,6 +1503,10 @@ class PagedSSDCacheIndex:
         self._children[parent_hash] -= 1
         if not self._children[parent_hash]:
             del self._children[parent_hash]
+            if self._leaf_heap is not None and parent_hash is not None:
+                parent_seq = self._lru_seq.get(parent_hash)
+                if parent_seq is not None:
+                    self._leaf_heap.push_or_update(parent_hash, parent_seq)
 
     def sort_lru_by_last_access(self) -> None:
         """Restore LRU ordering from each entry's last access timestamp."""
@@ -1342,6 +1521,9 @@ class PagedSSDCacheIndex:
                     key=lambda item: item[1],
                 )
             )
+            self._leaf_heap = None
+            self._lru_seq.clear()
+            self._next_seq = 0
 
     def get(self, block_hash: bytes) -> PagedSSDBlockMetadata | None:
         """
@@ -1372,6 +1554,9 @@ class PagedSSDCacheIndex:
 
             metadata = self._index.pop(block_hash)
             del self._lru[block_hash]
+            if self._leaf_heap is not None:
+                self._lru_seq.pop(block_hash, None)
+                self._leaf_heap.discard(block_hash)
             self._drop_child(metadata.parent_hash)
             self._total_size -= metadata.file_size
             if self._directory is not None:
@@ -1392,6 +1577,12 @@ class PagedSSDCacheIndex:
                 self._index[block_hash].touch()
                 self._lru.move_to_end(block_hash)
                 self._lru[block_hash] = self._index[block_hash].last_access
+                if self._leaf_heap is not None:
+                    self._next_seq += 1
+                    seq = self._next_seq
+                    self._lru_seq[block_hash] = seq
+                    if block_hash in self._leaf_heap:
+                        self._leaf_heap.push_or_update(block_hash, seq)
                 if self._directory is not None:
                     self._directory.touch(block_hash)
 
@@ -1419,10 +1610,28 @@ class PagedSSDCacheIndex:
         chain is evicted from its tail. A block in ``keep`` is never returned.
         """
         with self._lock:
-            for block_hash in self._lru:
-                if block_hash not in keep and block_hash not in self._children:
-                    return self._index[block_hash]
-            return None
+            if not self._index:
+                return None
+            heap = self._ensure_leaf_heap()
+            if not heap:
+                return None
+            top_key = heap.peek_key()
+            if not keep or top_key not in keep:
+                return self._index[top_key]
+            skipped: list[tuple[int, bytes]] = []
+            result: PagedSSDBlockMetadata | None = None
+            keep_lookup: Collection[bytes] = set(keep) if len(keep) > 4 else keep
+            try:
+                while heap:
+                    seq, block_hash = heap.pop_min()
+                    skipped.append((seq, block_hash))
+                    if block_hash not in keep_lookup:
+                        result = self._index[block_hash]
+                        break
+            finally:
+                for seq, block_hash in skipped:
+                    heap.push_or_update(block_hash, seq)
+            return result
 
     def evict_until_size(
         self,
@@ -1691,8 +1900,32 @@ class SharedHotCacheBudget:
         )
         # Entries per parent.
         self._children: Counter[tuple[int, bytes | None]] = Counter()
+        # Signed _entries order ranks (head decrements, tail increments);
+        # lazily built on first eviction so fill-up pays zero heap overhead.
+        self._entry_seq: dict[tuple[int, bytes], int] = {}
+        self._leaf_heap: _IndexedMinHeap[tuple[int, bytes]] | None = None
+        self._head_seq = 0
+        self._tail_seq = 0
         self._total_bytes = 0
         self._lock = threading.RLock()
+
+    def _ensure_leaf_heap(self) -> _IndexedMinHeap[tuple[int, bytes]]:
+        heap = self._leaf_heap
+        if heap is None:
+            heap = _IndexedMinHeap()
+            entry_seq: dict[tuple[int, bytes], int] = {}
+            leaves: list[tuple[int, tuple[int, bytes]]] = []
+            children = self._children
+            for seq, key in enumerate(self._entries, start=1):
+                entry_seq[key] = seq
+                if key not in children:
+                    leaves.append((seq, key))
+            self._entry_seq = entry_seq
+            self._head_seq = 0
+            self._tail_seq = len(self._entries)
+            heap.reset_sorted(leaves)
+            self._leaf_heap = heap
+        return heap
 
     @staticmethod
     def _key(owner: Any, block_hash: bytes) -> tuple[int, bytes]:
@@ -1722,28 +1955,76 @@ class SharedHotCacheBudget:
             )
             # Evict a block with a missing ancestor first.
             self._entries.move_to_end(key, last=entry.rooted)
+            heap = self._leaf_heap
+            if heap is not None:
+                if entry.rooted:
+                    self._tail_seq += 1
+                    seq = self._tail_seq
+                else:
+                    self._head_seq -= 1
+                    seq = self._head_seq
+                self._entry_seq[key] = seq
+                if key not in self._children:
+                    heap.push_or_update(key, seq)
 
     def _pop(self, key: tuple[int, bytes]) -> _HotCacheBudgetEntry | None:
         entry = self._entries.pop(key, None)
         if entry is not None:
             self._total_bytes = max(0, self._total_bytes - entry.size_bytes)
+            heap = self._leaf_heap
+            if heap is not None:
+                self._entry_seq.pop(key, None)
+                heap.discard(key)
             parent = (key[0], entry.parent_hash)
             self._children[parent] -= 1
             if not self._children[parent]:
                 del self._children[parent]
+                if heap is not None and entry.parent_hash is not None:
+                    parent_seq = self._entry_seq.get(parent)
+                    if parent_seq is not None:
+                        heap.push_or_update(parent, parent_seq)
         return entry
 
-    def _oldest(self, protected_hashes: set[bytes]) -> tuple[int, bytes] | None:
+    def _oldest(
+        self,
+        protected_hashes: Collection[bytes],
+        skipped: list[tuple[int, tuple[int, bytes]]] | None = None,
+    ) -> tuple[int, bytes] | None:
         # A prefix match starts at the root and stops at the first miss, so
         # evict each chain from its tail.
-        fallback = None
+        if not self._entries:
+            return None
+        heap = self._ensure_leaf_heap()
+        if heap:
+            if skipped is None:
+                top_key = heap.peek_key()
+                if not protected_hashes or top_key[1] not in protected_hashes:
+                    return top_key
+                local_skipped: list[tuple[int, tuple[int, bytes]]] = []
+                victim: tuple[int, bytes] | None = None
+                try:
+                    while heap:
+                        seq, key = heap.pop_min()
+                        local_skipped.append((seq, key))
+                        if key[1] not in protected_hashes:
+                            victim = key
+                            break
+                finally:
+                    for seq, key in local_skipped:
+                        heap.push_or_update(key, seq)
+                if victim is not None:
+                    return victim
+            else:
+                while heap:
+                    top_key = heap.peek_key()
+                    if not protected_hashes or top_key[1] not in protected_hashes:
+                        return top_key
+                    skipped.append(heap.pop_min())
+
         for key in self._entries:
-            if key[1] in protected_hashes:
-                continue
-            if key not in self._children:
+            if key[1] not in protected_hashes:
                 return key
-            fallback = fallback or key
-        return fallback
+        return None
 
     def forget(self, owner: Any, block_hash: bytes) -> None:
         """Remove one entry from budget accounting if present."""
@@ -1815,13 +2096,20 @@ class SharedHotCacheBudget:
         victims: list[tuple[Any, bytes, int]] = []
 
         with self._lock:
-            while self._total_bytes > target_bytes and self._entries:
-                victim_key = self._oldest(protected_hashes)
-                if victim_key is None:
-                    break
+            skipped: list[tuple[int, tuple[int, bytes]]] = []
+            try:
+                while self._total_bytes > target_bytes and self._entries:
+                    victim_key = self._oldest(protected_hashes, skipped)
+                    if victim_key is None:
+                        break
 
-                victim = self._pop(victim_key)
-                victims.append((victim.owner, victim.block_hash, victim.size_bytes))
+                    victim = self._pop(victim_key)
+                    victims.append((victim.owner, victim.block_hash, victim.size_bytes))
+            finally:
+                if self._leaf_heap is not None:
+                    for seq, key in skipped:
+                        if key in self._entries and key not in self._children:
+                            self._leaf_heap.push_or_update(key, seq)
 
         freed = 0
         for owner, block_hash, size_bytes in victims:
@@ -1850,13 +2138,20 @@ class SharedHotCacheBudget:
                 size_bytes=size_bytes,
                 parent_hash=parent_hash,
             )
-            self._children[key[0], parent_hash] += 1
+            parent = (key[0], parent_hash)
+            if (
+                self._leaf_heap is not None
+                and parent_hash is not None
+                and parent not in self._children
+            ):
+                self._leaf_heap.discard(parent)
+            self._children[parent] += 1
             self._total_bytes += size_bytes
 
             self._touch(key)
 
             while self._total_bytes > self.max_bytes:
-                victim_key = self._oldest(set())
+                victim_key = self._oldest(())
                 if victim_key == key and len(self._entries) == 1:
                     break
                 victim = self._pop(victim_key)
