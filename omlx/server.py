@@ -56,6 +56,10 @@ from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime
 from enum import Enum
 from functools import partial
+from json.encoder import (
+    encode_basestring as _encode_json_utf8,
+    encode_basestring_ascii as _encode_json_ascii,
+)
 from pathlib import Path
 from typing import Optional, Union
 
@@ -6588,6 +6592,14 @@ async def stream_completion(
     )
     if progress_request_id is not None:
         outputs = _with_prompt_progress(outputs, progress_request_id)
+    cmpl_prefix = (
+        f'data: {{"id": {_encode_json_ascii(response_id)}, '
+        '"object": "text_completion", "created": '
+    )
+    cmpl_mid = (
+        f', "model": {_encode_json_ascii(request.model)}, '
+        '"choices": [{"index": 0, "text": '
+    )
     try:
         async for output in outputs:
             if isinstance(output, _PromptProgress):
@@ -6610,22 +6622,15 @@ async def stream_completion(
                 chunk_text = _strip_synthetic_think_prefix(chunk_text, think_tag)
                 pending_think_prefix_strip = False
 
-            data = {
-                "id": response_id,
-                "object": "text_completion",
-                "created": int(time.time()),
-                "model": request.model,
-                "choices": [
-                    {
-                        "index": 0,
-                        "text": chunk_text,
-                        "finish_reason": (
-                            output.finish_reason if output.finished else None
-                        ),
-                    }
-                ],
-            }
-            yield f"data: {json.dumps(data)}\n\n"
+            finish_reason = output.finish_reason if output.finished else None
+            finish_json = (
+                "null" if finish_reason is None else _encode_json_ascii(finish_reason)
+            )
+            yield (
+                f"{cmpl_prefix}{int(time.time())}{cmpl_mid}"
+                f"{_encode_json_ascii(chunk_text)}, "
+                f'"finish_reason": {finish_json}}}]}}\n\n'
+            )
     except Exception as e:
         error_data = _streaming_error_payload(e, "completion streaming")
         yield f"data: {json.dumps(error_data)}\n\n"
@@ -7048,6 +7053,70 @@ def _merge_streamed_tool_call_prefix(streamed: list, terminal: list | None) -> l
     return merged
 
 
+_CHAT_DELTA_SUFFIX = "}}]}\n\n"
+
+
+class _ChatDeltaSSEEncoder:
+    __slots__ = (
+        "_id",
+        "_model",
+        "_prefix",
+        "_content_mid",
+        "_reasoning_mid",
+    )
+
+    def __init__(self, response_id: str, model: str) -> None:
+        self._id = response_id
+        self._model = model
+        self._prefix = (
+            f'data: {{"id":{_encode_json_utf8(response_id)},'
+            '"object":"chat.completion.chunk","created":'
+        )
+        model_mid = (
+            f',"model":{_encode_json_utf8(model)},' '"choices":[{"index":0,"delta":{'
+        )
+        self._content_mid = f'{model_mid}"content":'
+        self._reasoning_mid = f'{model_mid}"reasoning_content":'
+
+    def content(self, text: str, logprobs: ChoiceLogprobs | None = None) -> str:
+        if logprobs is not None:
+            chunk = ChatCompletionChunk(
+                id=self._id,
+                model=self._model,
+                choices=[
+                    ChatCompletionChunkChoice(
+                        delta=ChatCompletionChunkDelta(content=text),
+                        logprobs=logprobs,
+                        finish_reason=None,
+                    )
+                ],
+            )
+            return f"data: {chunk.model_dump_json(exclude_none=True)}\n\n"
+        return (
+            f"{self._prefix}{int(time.time())}"
+            f"{self._content_mid}{_encode_json_utf8(text)}{_CHAT_DELTA_SUFFIX}"
+        )
+
+    def reasoning(self, text: str, logprobs: ChoiceLogprobs | None = None) -> str:
+        if logprobs is not None:
+            chunk = ChatCompletionChunk(
+                id=self._id,
+                model=self._model,
+                choices=[
+                    ChatCompletionChunkChoice(
+                        delta=ChatCompletionChunkDelta(reasoning_content=text),
+                        logprobs=logprobs,
+                        finish_reason=None,
+                    )
+                ],
+            )
+            return f"data: {chunk.model_dump_json(exclude_none=True)}\n\n"
+        return (
+            f"{self._prefix}{int(time.time())}"
+            f"{self._reasoning_mid}{_encode_json_utf8(text)}{_CHAT_DELTA_SUFFIX}"
+        )
+
+
 async def stream_chat_completion(
     engine: BaseEngine,
     messages: list,
@@ -7106,6 +7175,7 @@ async def stream_chat_completion(
     # Reuse the id pre-minted by the caller (so the keepalive frame can share
     # it); otherwise mint one for direct/non-streaming callers.
     response_id = response_id or f"chatcmpl-{uuid.uuid4().hex[:8]}"
+    delta_encoder = _ChatDeltaSSEEncoder(response_id, request.model)
 
     # First chunk with role
     first_chunk = ChatCompletionChunk(
@@ -7211,55 +7281,53 @@ async def stream_chat_completion(
                         # content-channel calls take precedence, so they cannot
                         # be streamed safely before the turn finishes.
                         thinking_filter.take_completed_envelopes()
-                    chunk = ChatCompletionChunk(
-                        id=response_id,
-                        model=request.model,
-                        choices=[
-                            ChatCompletionChunkChoice(
-                                delta=ChatCompletionChunkDelta(
-                                    reasoning_content=thinking_delta
-                                ),
-                                finish_reason=None,
-                            )
-                        ],
-                    )
                     if thinking_delta:
                         accumulated_reasoning += thinking_delta
-                        chunk.choices[0].logprobs = take_logprobs()
-                        event = (
-                            f"data: {chunk.model_dump_json(exclude_none=True)}\n\n"
+                        event = delta_encoder.reasoning(
+                            thinking_delta,
+                            take_logprobs() if pending_logprobs else None,
                         )
-                        mark_visible_delta()
+                        if first_visible_time is None:
+                            mark_visible_delta()
                         yield event
 
                 # Emit content delta — filter out tool-call markup when
                 # tools are present so clients see clean streamed text.
                 if content_delta:
+                    if tool_filter is None:
+                        event = delta_encoder.content(
+                            content_delta,
+                            take_logprobs() if pending_logprobs else None,
+                        )
+                        if first_visible_time is None:
+                            mark_visible_delta()
+                        yield event
+                        continue
+
                     ordered_segments: list[ToolCallStreamSegment] = []
-                    if tool_filter:
-                        content_delta = tool_filter.feed(content_delta)
-                        if stream_completed_qwen_tools:
-                            ordered_segments = tool_filter.take_ordered_segments()
-                            # The legacy completed queue shares the same string
-                            # objects; drain it so ordered capture adds no
-                            # retained duplicate state.
-                            tool_filter.take_completed_envelopes()
-                            if tool_filter.completed_envelope_overflowed:
-                                logger.warning(
-                                    "Early qwen tool streaming disabled for this "
-                                    "Chat turn: completed-envelope queue exceeded "
-                                    "its count or byte bound"
-                                )
-                                stream_completed_qwen_tools = False
-                                stream_tool_sequence_safe = False
-                                ordered_segments = [
-                                    segment
-                                    for segment in ordered_segments
-                                    if segment.kind == "content"
-                                ]
-                        else:
-                            tool_filter.take_ordered_segments()
-                            tool_filter.take_completed_envelopes()
+                    content_delta = tool_filter.feed(content_delta)
+                    if stream_completed_qwen_tools:
+                        ordered_segments = tool_filter.take_ordered_segments()
+                        # The legacy completed queue shares the same string
+                        # objects; drain it so ordered capture adds no
+                        # retained duplicate state.
+                        tool_filter.take_completed_envelopes()
+                        if tool_filter.completed_envelope_overflowed:
+                            logger.warning(
+                                "Early qwen tool streaming disabled for this "
+                                "Chat turn: completed-envelope queue exceeded "
+                                "its count or byte bound"
+                            )
+                            stream_completed_qwen_tools = False
+                            stream_tool_sequence_safe = False
+                            ordered_segments = [
+                                segment
+                                for segment in ordered_segments
+                                if segment.kind == "content"
+                            ]
+                    else:
+                        tool_filter.take_ordered_segments()
+                        tool_filter.take_completed_envelopes()
                     if not ordered_segments and content_delta:
                         ordered_segments = [
                             ToolCallStreamSegment("content", content_delta)
@@ -7267,24 +7335,12 @@ async def stream_chat_completion(
 
                     for segment in ordered_segments:
                         if segment.kind == "content":
-                            chunk = ChatCompletionChunk(
-                                id=response_id,
-                                model=request.model,
-                                choices=[
-                                    ChatCompletionChunkChoice(
-                                        delta=ChatCompletionChunkDelta(
-                                            content=segment.text
-                                        ),
-                                        logprobs=take_logprobs(),
-                                        finish_reason=None,
-                                    )
-                                ],
+                            event = delta_encoder.content(
+                                segment.text,
+                                take_logprobs() if pending_logprobs else None,
                             )
-                            event = (
-                                f"data: {chunk.model_dump_json(exclude_none=True)}"
-                                "\n\n"
-                            )
-                            mark_visible_delta()
+                            if first_visible_time is None:
+                                mark_visible_delta()
                             yield event
                             continue
 
@@ -7363,72 +7419,28 @@ async def stream_chat_completion(
                 thinking_delta = thinking_filter.feed(thinking_delta)
             if thinking_delta:
                 accumulated_reasoning += thinking_delta
-                chunk = ChatCompletionChunk(
-                    id=response_id,
-                    model=request.model,
-                    choices=[
-                        ChatCompletionChunkChoice(
-                            delta=ChatCompletionChunkDelta(
-                                reasoning_content=thinking_delta
-                            ),
-                            finish_reason=None,
-                        )
-                    ],
-                )
-                event = f"data: {chunk.model_dump_json(exclude_none=True)}\n\n"
+                event = delta_encoder.reasoning(thinking_delta)
                 mark_visible_delta()
                 yield event
         if thinking_filter:
             remaining_thinking = thinking_filter.finish()
             if remaining_thinking:
                 accumulated_reasoning += remaining_thinking
-                chunk = ChatCompletionChunk(
-                    id=response_id,
-                    model=request.model,
-                    choices=[
-                        ChatCompletionChunkChoice(
-                            delta=ChatCompletionChunkDelta(
-                                reasoning_content=remaining_thinking
-                            ),
-                            finish_reason=None,
-                        )
-                    ],
-                )
-                event = f"data: {chunk.model_dump_json(exclude_none=True)}\n\n"
+                event = delta_encoder.reasoning(remaining_thinking)
                 mark_visible_delta()
                 yield event
         if content_delta:
             if tool_filter:
                 content_delta = tool_filter.feed(content_delta)
             if content_delta:
-                chunk = ChatCompletionChunk(
-                    id=response_id,
-                    model=request.model,
-                    choices=[
-                        ChatCompletionChunkChoice(
-                            delta=ChatCompletionChunkDelta(content=content_delta),
-                            finish_reason=None,
-                        )
-                    ],
-                )
-                event = f"data: {chunk.model_dump_json(exclude_none=True)}\n\n"
+                event = delta_encoder.content(content_delta)
                 mark_visible_delta()
                 yield event
 
         if tool_filter:
             remaining = tool_filter.finish()
             if remaining:
-                chunk = ChatCompletionChunk(
-                    id=response_id,
-                    model=request.model,
-                    choices=[
-                        ChatCompletionChunkChoice(
-                            delta=ChatCompletionChunkDelta(content=remaining),
-                            finish_reason=None,
-                        )
-                    ],
-                )
-                event = f"data: {chunk.model_dump_json(exclude_none=True)}\n\n"
+                event = delta_encoder.content(remaining)
                 mark_visible_delta()
                 yield event
 
@@ -7476,33 +7488,11 @@ async def stream_chat_completion(
         # Buffered mode: emit thinking and cleaned content now
         if not stream_content:
             if cleaned_thinking:
-                chunk = ChatCompletionChunk(
-                    id=response_id,
-                    model=request.model,
-                    choices=[
-                        ChatCompletionChunkChoice(
-                            delta=ChatCompletionChunkDelta(
-                                reasoning_content=cleaned_thinking
-                            ),
-                            finish_reason=None,
-                        )
-                    ],
-                )
-                event = f"data: {chunk.model_dump_json(exclude_none=True)}\n\n"
+                event = delta_encoder.reasoning(cleaned_thinking)
                 mark_visible_delta()
                 yield event
             if cleaned_text:
-                chunk = ChatCompletionChunk(
-                    id=response_id,
-                    model=request.model,
-                    choices=[
-                        ChatCompletionChunkChoice(
-                            delta=ChatCompletionChunkDelta(content=cleaned_text),
-                            finish_reason=None,
-                        )
-                    ],
-                )
-                event = f"data: {chunk.model_dump_json(exclude_none=True)}\n\n"
+                event = delta_encoder.content(cleaned_text)
                 mark_visible_delta()
                 yield event
 
@@ -7521,33 +7511,11 @@ async def stream_chat_completion(
     if not tool_calls and not tool_failure:
         if recovered_thinking:
             accumulated_reasoning += recovered_thinking
-            chunk = ChatCompletionChunk(
-                id=response_id,
-                model=request.model,
-                choices=[
-                    ChatCompletionChunkChoice(
-                        delta=ChatCompletionChunkDelta(
-                            reasoning_content=recovered_thinking
-                        ),
-                        finish_reason=None,
-                    )
-                ],
-            )
-            event = f"data: {chunk.model_dump_json(exclude_none=True)}\n\n"
+            event = delta_encoder.reasoning(recovered_thinking)
             mark_visible_delta()
             yield event
         if recovered_content:
-            chunk = ChatCompletionChunk(
-                id=response_id,
-                model=request.model,
-                choices=[
-                    ChatCompletionChunkChoice(
-                        delta=ChatCompletionChunkDelta(content=recovered_content),
-                        finish_reason=None,
-                    )
-                ],
-            )
-            event = f"data: {chunk.model_dump_json(exclude_none=True)}\n\n"
+            event = delta_encoder.content(recovered_content)
             mark_visible_delta()
             yield event
 
@@ -9723,6 +9691,8 @@ async def stream_responses_api(
     next_output_index = 0
     reasoning_output_index: Optional[int] = None  # captured when reasoning opens
     msg_output_index: Optional[int] = None  # captured when message opens
+    reasoning_delta_prefix = ""
+    content_delta_prefix = ""
 
     # Build initial response object (in_progress, empty output)
     initial_response = ResponseObject(
@@ -9764,12 +9734,19 @@ async def stream_responses_api(
 
     # --- helper closures for lazy item emission ----------------------
     def _open_reasoning():
-        nonlocal seq, reasoning_opened, reasoning_output_index, next_output_index
+        nonlocal seq, reasoning_opened, reasoning_output_index, next_output_index, reasoning_delta_prefix
         if reasoning_opened:
             return []
         reasoning_opened = True
         reasoning_output_index = next_output_index
         next_output_index += 1
+        reasoning_delta_prefix = (
+            "event: response.reasoning_summary_text.delta\n"
+            'data: {"type": "response.reasoning_summary_text.delta", '
+            f'"item_id": {_encode_json_ascii(reasoning_id)}, '
+            f'"output_index": {reasoning_output_index}, '
+            '"summary_index": 0, "delta": '
+        )
         events = []
         seq = stream_state.next_sequence()
         events.append(
@@ -9859,12 +9836,19 @@ async def stream_responses_api(
         return events
 
     def _open_message():
-        nonlocal seq, message_opened, next_output_index, msg_output_index
+        nonlocal seq, message_opened, next_output_index, msg_output_index, content_delta_prefix
         if message_opened:
             return []
         message_opened = True
         msg_output_index = next_output_index
         next_output_index += 1
+        content_delta_prefix = (
+            "event: response.output_text.delta\n"
+            'data: {"type": "response.output_text.delta", '
+            f'"item_id": {_encode_json_ascii(msg_id)}, '
+            f'"output_index": {msg_output_index}, '
+            '"content_index": 0, "delta": '
+        )
         events = []
         seq = stream_state.next_sequence()
         events.append(
@@ -9903,48 +9887,42 @@ async def stream_responses_api(
     def _emit_reasoning_delta(delta: str):
         nonlocal seq, accumulated_reasoning
         if not delta:
-            return []
+            return ()
         accumulated_reasoning += delta
-        events = []
-        events.extend(_open_reasoning())
+        if reasoning_opened:
+            seq = stream_state.next_sequence()
+            return (
+                f"{reasoning_delta_prefix}{_encode_json_ascii(delta)}, "
+                f'"sequence_number": {seq}}}\n\n',
+            )
+        events = _open_reasoning()
         seq = stream_state.next_sequence()
         events.append(
-            format_sse_event(
-                "response.reasoning_summary_text.delta",
-                {
-                    "type": "response.reasoning_summary_text.delta",
-                    "item_id": reasoning_id,
-                    "output_index": reasoning_output_index,
-                    "summary_index": 0,
-                    "delta": delta,
-                    "sequence_number": seq,
-                },
-            )
+            f"{reasoning_delta_prefix}{_encode_json_ascii(delta)}, "
+            f'"sequence_number": {seq}}}\n\n'
         )
         return events
 
     def _emit_content_delta(delta: str):
         nonlocal seq, held_whitespace
+        if message_opened and (reasoning_closed or not reasoning_opened):
+            message_deltas.append(delta)
+            seq = stream_state.next_sequence()
+            return (
+                f"{content_delta_prefix}{_encode_json_ascii(delta)}, "
+                f'"sequence_number": {seq}}}\n\n',
+            )
         if not message_opened and not delta.strip():
             held_whitespace += delta
-            return []
+            return ()
         delta = held_whitespace + delta
         held_whitespace = ""
         events = [*_close_reasoning(), *_open_message()]
         message_deltas.append(delta)
         seq = stream_state.next_sequence()
         events.append(
-            format_sse_event(
-                "response.output_text.delta",
-                {
-                    "type": "response.output_text.delta",
-                    "item_id": msg_id,
-                    "output_index": msg_output_index,
-                    "content_index": 0,
-                    "delta": delta,
-                    "sequence_number": seq,
-                },
-            )
+            f"{content_delta_prefix}{_encode_json_ascii(delta)}, "
+            f'"sequence_number": {seq}}}\n\n'
         )
         return events
 
@@ -10003,15 +9981,36 @@ async def stream_responses_api(
                 if thinking_delta:
                     if thinking_filter:
                         thinking_delta = thinking_filter.feed(thinking_delta)
-                    for ev in _emit_reasoning_delta(thinking_delta):
-                        yield ev
+                    if thinking_delta:
+                        if reasoning_opened:
+                            accumulated_reasoning += thinking_delta
+                            seq = stream_state.next_sequence()
+                            yield (
+                                f"{reasoning_delta_prefix}"
+                                f"{_encode_json_ascii(thinking_delta)}, "
+                                f'"sequence_number": {seq}}}\n\n'
+                            )
+                        else:
+                            for ev in _emit_reasoning_delta(thinking_delta):
+                                yield ev
 
                 if content_delta:
                     if tool_filter:
                         content_delta = tool_filter.feed(content_delta)
                     if content_delta:
-                        for ev in _emit_content_delta(content_delta):
-                            yield ev
+                        if message_opened and (
+                            reasoning_closed or not reasoning_opened
+                        ):
+                            message_deltas.append(content_delta)
+                            seq = stream_state.next_sequence()
+                            yield (
+                                f"{content_delta_prefix}"
+                                f"{_encode_json_ascii(content_delta)}, "
+                                f'"sequence_number": {seq}}}\n\n'
+                            )
+                        else:
+                            for ev in _emit_content_delta(content_delta):
+                                yield ev
     except Exception as e:
         if isinstance(e, PrefillMemoryExceededError):
             # Same shadowing as the chat generator (#3036): surface the

@@ -2757,3 +2757,311 @@ def test_completions_grammar_reaches_the_engine(
     assert response.status_code == 200, response.text
     generated = streamed_kwargs[0] if stream else engine.generate.call_args.kwargs
     assert generated["compiled_grammar"] is compiled
+
+
+@pytest.mark.asyncio
+async def test_chat_stream_delta_sse_matches_pydantic_exact_bytes(monkeypatch):
+    from omlx.api.openai_models import (
+        ChatCompletionChunk,
+        ChatCompletionChunkChoice,
+        ChatCompletionChunkDelta,
+        ChatCompletionRequest,
+        Message,
+    )
+    from omlx.server import stream_chat_completion
+
+    monkeypatch.setattr(srv.time, "time", lambda: 1700000000.0)
+    monkeypatch.setattr("omlx.api.shared_models.time.time", lambda: 1700000000.0)
+
+    tricky_tokens = [
+        "<think>",
+        'thought "1"\\path\x00\x08\x0c\n\r\t\x1f',
+        "思考 🚀 \u2028\u2029",
+        "</think>",
+        'answer "ok"\\done\n\t',
+        "日本語 café 🎉 </script>",
+    ]
+    model_name = 'org/"model"-日本\\v1'
+    response_id = 'chatcmpl-"id"\\1'
+
+    class Engine:
+        tokenizer = None
+        is_diffusion_model = False
+
+        async def stream_chat(self, messages, **kwargs):
+            for idx, tok in enumerate(tricky_tokens, start=1):
+                yield GenerationOutput(
+                    text="",
+                    new_text=tok,
+                    prompt_tokens=10,
+                    completion_tokens=idx,
+                    finished=False,
+                )
+            yield GenerationOutput(
+                text="".join(tricky_tokens),
+                new_text="",
+                prompt_tokens=10,
+                completion_tokens=len(tricky_tokens),
+                finished=True,
+                finish_reason="stop",
+            )
+
+    request = ChatCompletionRequest(
+        model=model_name,
+        messages=[Message(role="user", content="hi")],
+        stream=True,
+    )
+    events = [
+        ev
+        async for ev in stream_chat_completion(
+            Engine(),
+            [{"role": "user", "content": "hi"}],
+            request,
+            response_id=response_id,
+        )
+    ]
+
+    expected_deltas = [
+        ChatCompletionChunkDelta(reasoning_content=tricky_tokens[1]),
+        ChatCompletionChunkDelta(reasoning_content=tricky_tokens[2]),
+        ChatCompletionChunkDelta(content=tricky_tokens[4]),
+        ChatCompletionChunkDelta(content=tricky_tokens[5]),
+    ]
+    # events[0] is role chunk, events[1..4] are delta chunks, followed by finish + [DONE]
+    delta_events = events[1 : 1 + len(expected_deltas)]
+    for actual, delta in zip(delta_events, expected_deltas):
+        expected = (
+            "data: "
+            + ChatCompletionChunk(
+                id=response_id,
+                created=1700000000,
+                model=model_name,
+                choices=[ChatCompletionChunkChoice(delta=delta, finish_reason=None)],
+            ).model_dump_json(exclude_none=True)
+            + "\n\n"
+        )
+        assert actual == expected
+
+
+@pytest.mark.asyncio
+async def test_chat_stream_delta_sse_preserves_logprobs_exact_bytes(monkeypatch):
+    from omlx.api.openai_models import (
+        ChatCompletionChunk,
+        ChatCompletionChunkChoice,
+        ChatCompletionChunkDelta,
+        ChatCompletionRequest,
+        Message,
+    )
+    from omlx.server import _choice_logprobs, stream_chat_completion
+
+    monkeypatch.setattr(srv.time, "time", lambda: 1700000000.0)
+    monkeypatch.setattr("omlx.api.shared_models.time.time", lambda: 1700000000.0)
+
+    lp = TokenLogprob(
+        token_id=1,
+        text="hi",
+        token_bytes=[104, 105],
+        logprob=-0.25,
+        top=[],
+    )
+
+    class Engine:
+        tokenizer = None
+        is_diffusion_model = False
+
+        async def stream_chat(self, messages, **kwargs):
+            yield GenerationOutput(
+                text="hi",
+                new_text="hi",
+                logprobs=[lp],
+                prompt_tokens=4,
+                completion_tokens=1,
+                finished=True,
+                finish_reason="stop",
+            )
+
+    request = ChatCompletionRequest(
+        model="test-model",
+        messages=[Message(role="user", content="hi")],
+        stream=True,
+        logprobs=True,
+    )
+    events = [
+        ev
+        async for ev in stream_chat_completion(
+            Engine(),
+            [{"role": "user", "content": "hi"}],
+            request,
+            response_id="chatcmpl-lp",
+        )
+    ]
+
+    expected = (
+        "data: "
+        + ChatCompletionChunk(
+            id="chatcmpl-lp",
+            created=1700000000,
+            model="test-model",
+            choices=[
+                ChatCompletionChunkChoice(
+                    delta=ChatCompletionChunkDelta(content="hi"),
+                    logprobs=_choice_logprobs([lp]),
+                    finish_reason=None,
+                )
+            ],
+        ).model_dump_json(exclude_none=True)
+        + "\n\n"
+    )
+    assert events[1] == expected
+
+
+@pytest.mark.asyncio
+async def test_completion_stream_sse_matches_json_dumps_exact_bytes(monkeypatch):
+    from omlx.api.openai_models import CompletionRequest
+    from omlx.server import stream_completion
+
+    monkeypatch.setattr(srv.time, "time", lambda: 1700000000.0)
+    model_name = 'org/"model"\\日本'
+    response_id = 'cmpl-"1"\\a'
+    pieces = ['hello "world"\\', "\x00\n\t日本語 🚀", "end"]
+
+    class Engine:
+        tokenizer = None
+        is_diffusion_model = False
+
+        async def stream_generate(self, prompt, **kwargs):
+            for idx, piece in enumerate(pieces):
+                is_last = idx == len(pieces) - 1
+                yield GenerationOutput(
+                    text="".join(pieces[: idx + 1]),
+                    new_text=piece,
+                    prompt_tokens=5,
+                    completion_tokens=idx + 1,
+                    finished=is_last,
+                    finish_reason="stop" if is_last else None,
+                )
+
+    request = CompletionRequest(model=model_name, prompt="p", stream=True)
+    events = [
+        ev
+        async for ev in stream_completion(
+            Engine(),
+            "p",
+            request,
+            prompt_token_ids=[],
+            response_id=response_id,
+        )
+    ]
+
+    assert events[-1] == "data: [DONE]\n\n"
+    for idx, piece in enumerate(pieces):
+        is_last = idx == len(pieces) - 1
+        expected = (
+            "data: "
+            + json.dumps(
+                {
+                    "id": response_id,
+                    "object": "text_completion",
+                    "created": 1700000000,
+                    "model": model_name,
+                    "choices": [
+                        {
+                            "index": 0,
+                            "text": piece,
+                            "finish_reason": "stop" if is_last else None,
+                        }
+                    ],
+                }
+            )
+            + "\n\n"
+        )
+        assert events[idx] == expected
+
+
+@pytest.mark.asyncio
+async def test_responses_stream_delta_sse_matches_format_sse_event_exact_bytes():
+    from omlx.api.responses_models import ResponsesRequest
+    from omlx.api.responses_utils import format_sse_event as format_responses_sse
+    from omlx.server import stream_responses_api
+
+    # Covers leading whitespace holding, content -> mid-stream thinking ->
+    # content transition (where the opened reasoning item must close cleanly),
+    # and Unicode / control-character escaping.
+    stream_pieces = [
+        "  ",
+        'first "chunk"\\1\n',
+        "日本語 🚀",
+        "<think>",
+        'mid "thought"\x00\t',
+        "続き",
+        "</think>",
+        "after",
+    ]
+
+    class Engine:
+        tokenizer = SimpleNamespace(
+            encode=lambda text, add_special_tokens=False: list(range(len(text)))
+        )
+        is_diffusion_model = False
+
+        async def stream_chat(self, messages, **kwargs):
+            for idx, piece in enumerate(stream_pieces, start=1):
+                yield GenerationOutput(
+                    text="",
+                    new_text=piece,
+                    prompt_tokens=8,
+                    completion_tokens=idx,
+                    finished=False,
+                )
+            yield GenerationOutput(
+                text="".join(stream_pieces),
+                new_text="",
+                prompt_tokens=8,
+                completion_tokens=len(stream_pieces),
+                finished=True,
+                finish_reason="stop",
+            )
+
+    request = ResponsesRequest(model="test-model", input="hi", stream=True)
+    events = [
+        ev
+        async for ev in stream_responses_api(
+            Engine(),
+            [{"role": "user", "content": "hi"}],
+            request,
+            store_response=False,
+        )
+    ]
+
+    parsed = []
+    for raw in events:
+        event_line, data_line = raw.strip().split("\n", 1)
+        event_type = event_line.removeprefix("event: ")
+        payload = json.loads(data_line.removeprefix("data: "))
+        parsed.append((event_type, payload, raw))
+        if event_type in (
+            "response.output_text.delta",
+            "response.reasoning_summary_text.delta",
+        ):
+            assert raw == format_responses_sse(event_type, payload)
+
+    event_types = [et for et, _, _ in parsed]
+    # Reasoning opened after initial content must still close before "after" is emitted.
+    reasoning_done_idx = event_types.index("response.reasoning_summary_text.done")
+    text_deltas = [
+        (i, p["delta"])
+        for i, (et, p, _) in enumerate(parsed)
+        if et == "response.output_text.delta"
+    ]
+    assert [d for _, d in text_deltas] == [
+        '  first "chunk"\\1\n',
+        "日本語 🚀",
+        "after",
+    ]
+    assert text_deltas[-1][0] > reasoning_done_idx
+    reasoning_deltas = [
+        p["delta"]
+        for et, p, _ in parsed
+        if et == "response.reasoning_summary_text.delta"
+    ]
+    assert reasoning_deltas == ['mid "thought"\x00\t', "続き"]

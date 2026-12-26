@@ -1991,6 +1991,50 @@ class TestSSEEventFormatters:
         assert "event: content_block_delta" in result
         assert "input_json_delta" in result
 
+    def test_delta_events_match_format_sse_event_exact_bytes(self):
+        """Delta SSE helpers match format_sse_event byte-for-byte across escapes and Unicode."""
+        from omlx.api.anthropic_utils import create_thinking_delta_event
+
+        payloads = [
+            "",
+            "Hello, world!",
+            'quote"backslash\\slash/',
+            "\x00\x08\x0c\n\r\t\x1f",
+            "日本語 café 🚀 \u2028\u2029 </script>",
+            '{"key": "val\\n1"}',
+        ]
+        for index in (0, 2, 11):
+            for payload in payloads:
+                assert create_text_delta_event(index, payload) == format_sse_event(
+                    "content_block_delta",
+                    {
+                        "type": "content_block_delta",
+                        "index": index,
+                        "delta": {"type": "text_delta", "text": payload},
+                    },
+                )
+                assert create_thinking_delta_event(index, payload) == format_sse_event(
+                    "content_block_delta",
+                    {
+                        "type": "content_block_delta",
+                        "index": index,
+                        "delta": {"type": "thinking_delta", "thinking": payload},
+                    },
+                )
+                assert create_input_json_delta_event(
+                    index, payload
+                ) == format_sse_event(
+                    "content_block_delta",
+                    {
+                        "type": "content_block_delta",
+                        "index": index,
+                        "delta": {
+                            "type": "input_json_delta",
+                            "partial_json": payload,
+                        },
+                    },
+                )
+
     def test_create_content_block_stop_event(self):
         """Test creating content_block_stop event."""
         result = create_content_block_stop_event(0)

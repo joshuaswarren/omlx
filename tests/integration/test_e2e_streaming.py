@@ -2326,26 +2326,22 @@ class TestStreamingHelperFunctions:
         monkeypatch,
     ):
         from omlx.api.openai_models import (
-            ChatCompletionChunk,
             ChatCompletionRequest,
             Message,
         )
-        from omlx.server import stream_chat_completion
+        from omlx.server import _ChatDeltaSSEEncoder, stream_chat_completion
 
         visible_serialized = False
-        original_dump = ChatCompletionChunk.model_dump_json
+        original_content = _ChatDeltaSSEEncoder.content
 
-        def tracked_dump(chunk, *args, **kwargs):
+        def tracked_content(encoder, text, logprobs=None):
             nonlocal visible_serialized
-            result = original_dump(chunk, *args, **kwargs)
-            if any(
-                getattr(choice.delta, "content", None)
-                for choice in chunk.choices
-            ):
+            result = original_content(encoder, text, logprobs)
+            if text:
                 visible_serialized = True
             return result
 
-        monkeypatch.setattr(ChatCompletionChunk, "model_dump_json", tracked_dump)
+        monkeypatch.setattr(_ChatDeltaSSEEncoder, "content", tracked_content)
         ticks = iter([100.0, 102.5, 110.0])
 
         def perf_counter():

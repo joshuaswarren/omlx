@@ -9,6 +9,7 @@ import base64
 import json
 import logging
 import uuid
+from json.encoder import encode_basestring_ascii as _encode_json_ascii
 from typing import Any
 
 from .anthropic_models import (
@@ -1199,37 +1200,28 @@ def create_content_block_start_event(index: int, block_type: str, **kwargs) -> s
 
 def create_thinking_delta_event(index: int, thinking: str) -> str:
     """Create content_block_delta SSE event for thinking content."""
-    return format_sse_event(
-        "content_block_delta",
-        {
-            "type": "content_block_delta",
-            "index": index,
-            "delta": {"type": "thinking_delta", "thinking": thinking},
-        },
+    return (
+        'event: content_block_delta\ndata: {"type": "content_block_delta", '
+        f'"index": {index}, "delta": {{"type": "thinking_delta", '
+        f'"thinking": {_encode_json_ascii(thinking)}}}}}\n\n'
     )
 
 
 def create_text_delta_event(index: int, text: str) -> str:
     """Create content_block_delta SSE event for text."""
-    return format_sse_event(
-        "content_block_delta",
-        {
-            "type": "content_block_delta",
-            "index": index,
-            "delta": {"type": "text_delta", "text": text},
-        },
+    return (
+        'event: content_block_delta\ndata: {"type": "content_block_delta", '
+        f'"index": {index}, "delta": {{"type": "text_delta", '
+        f'"text": {_encode_json_ascii(text)}}}}}\n\n'
     )
 
 
 def create_input_json_delta_event(index: int, partial_json: str) -> str:
     """Create content_block_delta SSE event for tool input JSON."""
-    return format_sse_event(
-        "content_block_delta",
-        {
-            "type": "content_block_delta",
-            "index": index,
-            "delta": {"type": "input_json_delta", "partial_json": partial_json},
-        },
+    return (
+        'event: content_block_delta\ndata: {"type": "content_block_delta", '
+        f'"index": {index}, "delta": {{"type": "input_json_delta", '
+        f'"partial_json": {_encode_json_ascii(partial_json)}}}}}\n\n'
     )
 
 
