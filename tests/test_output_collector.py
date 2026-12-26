@@ -190,11 +190,16 @@ class TestRequestOutputCollectorPut:
         collector.put(output1)
         collector.put(output2)
 
-        # Should be merged
-        assert collector.output is not None
-        assert collector.output.new_token_ids == [100, 101]
-        assert collector.output.new_text == "Hello world"
-        assert collector.output.completion_tokens == 2
+        assert collector.get_nowait() == RequestOutput(
+            request_id="test-001",
+            new_token_ids=[100, 101],
+            new_text="Hello world",
+            completion_tokens=2,
+        )
+        assert output1.new_token_ids == [100]
+        assert output1.new_text == "Hello"
+        assert output2.new_token_ids == [101]
+        assert output2.new_text == " world"
 
     def test_put_multiple_without_aggregation(self):
         """Test putting multiple outputs replaces without aggregation."""
