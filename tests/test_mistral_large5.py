@@ -412,6 +412,23 @@ def test_fp16_recast_keeps_image_features_finite() -> None:
     assert numerics_revision_for_model(model) == "fp16-recast-lm"
 
 
+def test_prefill_projects_only_requested_logits() -> None:
+    mx.random.seed(5)
+    model = Model(_tiny_config())
+    lm = model.language_model
+    ids = mx.array([[1, 5, 12, 33]])
+    full = lm(ids, return_hidden=True)
+
+    with patch.object(type(lm), "_project_logits", wraps=lm._project_logits) as project:
+        tail = model(ids, logits_to_keep=2, return_hidden=True)
+        skipped = model(ids, skip_lm_head=True, logits_to_keep=1)
+
+    assert [call.args[0].shape[1] for call in project.call_args_list] == [2]
+    assert mx.allclose(tail.logits, full.logits[:, -2:], atol=1e-5).item()
+    assert mx.array_equal(tail.hidden_states, full.hidden_states).item()
+    assert skipped.logits.shape == (1, 1, 1)
+
+
 def test_logits_are_projected_in_float32() -> None:
     mx.random.seed(5)
     lm = Model(_tiny_config()).language_model
