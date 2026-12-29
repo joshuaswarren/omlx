@@ -6,6 +6,7 @@ import plistlib
 import shlex
 import sys
 import time
+import tomllib
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
@@ -441,6 +442,26 @@ class TestCodexConfigWriter:
         assert "max_concurrent_threads_per_session = 4" in content
         assert 'name = "oMLX"' in content
         assert "old-omlx" not in content
+
+    def test_preserves_section_with_inline_header_comment(self, tmp_path):
+        config_path = tmp_path / "config.toml"
+        config_path.write_text(
+            "[model_providers.omlx]\n"
+            'name = "old-omlx"\n'
+            "\n"
+            "[mcp_servers.docs] # Local documentation server\n"
+            'command = "docs-mcp"\n',
+            encoding="utf-8",
+        )
+
+        write_codex_config(
+            config_path, ctx(port=8000, model="new-model"), tmp_path / "c.json"
+        )
+
+        with config_path.open("rb") as file:
+            config = tomllib.load(file)
+        assert config["mcp_servers"]["docs"] == {"command": "docs-mcp"}
+        assert config["model_providers"]["omlx"]["name"] == "oMLX"
 
     def test_clears_stale_reasoning_effort(self, tmp_path):
         config_path = tmp_path / "config.toml"

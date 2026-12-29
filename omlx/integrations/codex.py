@@ -317,9 +317,10 @@ def write_codex_config(
 
     for line in lines:
         stripped = line.strip()
-        if stripped.startswith("[") and stripped.endswith("]"):
+        header = re.fullmatch(r"(\[.*?\])(?:\s*#.*)?", stripped)
+        if header:
             in_any_section = True
-            in_omlx_section = stripped == "[model_providers.omlx]"
+            in_omlx_section = header[1] == "[model_providers.omlx]"
 
         # Handle top-level keys
         if not in_any_section and "=" in stripped:
