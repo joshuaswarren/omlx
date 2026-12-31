@@ -817,3 +817,93 @@ class TestExternalChatAdapter:
         finally:
             await client.aclose()
         assert captured["body"]["max_tokens"] == 2048
+
+
+# =============================================================================
+# Client retry/backoff contract
+# =============================================================================
+
+
+class TestClientRetryContract:
+    """One HTTP attempt per call: the client adds no implicit retry,
+    backoff delay or circuit-breaker state. A failure surfaces as a typed
+    ExternalEndpointError and the next call goes back on the wire."""
+
+    async def test_http_error_attempted_once(self):
+        hits = []
+
+        def handler(request):
+            hits.append(request)
+            return httpx.Response(500, json={"error": {"message": "boom"}})
+
+        client = _client(handler)
+        try:
+            with pytest.raises(ExternalEndpointError) as exc:
+                await client.chat_completion(
+                    [{"role": "user", "content": "hi"}], 8, None
+                )
+        finally:
+            await client.aclose()
+        assert exc.value.status == "http_error"
+        assert len(hits) == 1
+
+    async def test_transport_error_attempted_once(self):
+        hits = []
+
+        def handler(request):
+            hits.append(request)
+            raise httpx.ConnectError("refused", request=request)
+
+        client = _client(handler)
+        try:
+            with pytest.raises(ExternalEndpointError) as exc:
+                await client.chat_completion(
+                    [{"role": "user", "content": "hi"}], 8, None
+                )
+        finally:
+            await client.aclose()
+        assert exc.value.status == "connection_error"
+        assert len(hits) == 1
+
+    async def test_stream_attempted_once(self):
+        hits = []
+
+        def handler(request):
+            hits.append(request)
+            return httpx.Response(503, text="unavailable")
+
+        client = _client(handler)
+        try:
+            with pytest.raises(ExternalEndpointError) as exc:
+                await client.stream_chat_completion(
+                    messages=[{"role": "user", "content": "hi"}],
+                    max_tokens=8,
+                    temperature=0.0,
+                )
+        finally:
+            await client.aclose()
+        assert exc.value.status == "http_error"
+        assert len(hits) == 1
+
+    async def test_failure_leaves_no_backoff_state(self):
+        hits = []
+
+        def handler(request):
+            hits.append(request)
+            if len(hits) == 1:
+                return httpx.Response(500, json={"error": {"message": "boom"}})
+            return _completion_response(text="ok")
+
+        client = _client(handler)
+        try:
+            with pytest.raises(ExternalEndpointError):
+                await client.chat_completion(
+                    [{"role": "user", "content": "hi"}], 8, None
+                )
+            result = await client.chat_completion(
+                [{"role": "user", "content": "hi"}], 8, None
+            )
+        finally:
+            await client.aclose()
+        assert result.text == "ok"
+        assert len(hits) == 2
